@@ -25,6 +25,7 @@ dist/
 # TypeScript / Node / WASM
 node_modules/
 pkg/
+pkg-*/
 *.wasm
 
 # IDE & OS
