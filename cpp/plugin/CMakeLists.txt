@@ -14,7 +14,7 @@ juce_add_plugin(DspLabSynth
   NEEDS_MIDI_INPUT TRUE
   NEEDS_MIDI_OUTPUT FALSE
   IS_MIDI_EFFECT FALSE
-  EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+  EDITOR_WANTS_KEYBOARD_FOCUS TRUE
   COPY_PLUGIN_AFTER_BUILD TRUE
   PLUGIN_MANUFACTURER_CODE Dspl
   PLUGIN_CODE Dsyn
@@ -25,6 +25,8 @@ juce_add_plugin(DspLabSynth
 target_sources(DspLabSynth PRIVATE
   PluginProcessor.cpp
   PluginProcessor.h
+  PluginEditor.cpp
+  PluginEditor.h
 )
 
 target_compile_definitions(DspLabSynth PUBLIC

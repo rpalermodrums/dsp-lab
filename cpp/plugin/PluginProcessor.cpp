@@ -1,8 +1,13 @@
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+#include <cmath>
 
 DspLabSynthProcessor::DspLabSynthProcessor()
     : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMS", createParameterLayout()) {}
+      apvts(*this, nullptr, "PARAMS", createParameterLayout()) {
+  for (auto& s : scopeRing_) s.store(0.0f, std::memory_order_relaxed);
+}
 
 juce::AudioProcessorValueTreeState::ParameterLayout DspLabSynthProcessor::createParameterLayout() {
   std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
@@ -10,34 +15,40 @@ juce::AudioProcessorValueTreeState::ParameterLayout DspLabSynthProcessor::create
   params.push_back(std::make_unique<juce::AudioParameterChoice>(
       juce::ParameterID{"waveform", 1}, "Waveform", juce::StringArray{"Sine", "Saw", "Square"}, 1));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"cutoff", 1}, "Cutoff Hz",
-      juce::NormalisableRange<float>(20.0f, 18000.0f, 1.0f, 0.25f), 1800.0f));
+      juce::ParameterID{"cutoff", 1}, "Cutoff",
+      juce::NormalisableRange<float>(20.0f, 18000.0f, 1.0f, 0.25f), 1800.0f,
+      juce::AudioParameterFloatAttributes().withLabel("Hz")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"resonance", 1}, "Resonance Q",
-      juce::NormalisableRange<float>(0.5f, 10.0f, 0.01f, 0.5f), 1.5f));
+      juce::ParameterID{"resonance", 1}, "Resonance",
+      juce::NormalisableRange<float>(0.5f, 10.0f, 0.01f, 0.5f), 1.5f,
+      juce::AudioParameterFloatAttributes().withLabel("Q")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"attack", 1}, "Attack s",
-      juce::NormalisableRange<float>(0.002f, 2.0f, 0.001f, 0.4f), 0.01f));
+      juce::ParameterID{"attack", 1}, "Attack",
+      juce::NormalisableRange<float>(0.002f, 2.0f, 0.001f, 0.4f), 0.01f,
+      juce::AudioParameterFloatAttributes().withLabel("s")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"decay", 1}, "Decay s",
-      juce::NormalisableRange<float>(0.005f, 3.0f, 0.001f, 0.4f), 0.18f));
+      juce::ParameterID{"decay", 1}, "Decay",
+      juce::NormalisableRange<float>(0.005f, 3.0f, 0.001f, 0.4f), 0.18f,
+      juce::AudioParameterFloatAttributes().withLabel("s")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
       juce::ParameterID{"sustain", 1}, "Sustain",
       juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.65f));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"release", 1}, "Release s",
-      juce::NormalisableRange<float>(0.005f, 4.0f, 0.001f, 0.4f), 0.30f));
+      juce::ParameterID{"release", 1}, "Release",
+      juce::NormalisableRange<float>(0.005f, 4.0f, 0.001f, 0.4f), 0.30f,
+      juce::AudioParameterFloatAttributes().withLabel("s")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"delayTime", 1}, "Delay Time s",
-      juce::NormalisableRange<float>(0.02f, 1.2f, 0.001f), 0.28f));
+      juce::ParameterID{"delayTime", 1}, "Time",
+      juce::NormalisableRange<float>(0.02f, 1.2f, 0.001f), 0.28f,
+      juce::AudioParameterFloatAttributes().withLabel("s")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"delayFeedback", 1}, "Delay Feedback",
+      juce::ParameterID{"delayFeedback", 1}, "Feedback",
       juce::NormalisableRange<float>(0.0f, 0.90f, 0.01f), 0.35f));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"delayMix", 1}, "Delay Mix",
+      juce::ParameterID{"delayMix", 1}, "Mix",
       juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.25f));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
-      juce::ParameterID{"gain", 1}, "Master Gain",
+      juce::ParameterID{"gain", 1}, "Gain",
       juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.35f));
 
   return {params.begin(), params.end()};
@@ -80,6 +91,8 @@ void DspLabSynthProcessor::processBlock(juce::AudioBuffer<float>& buffer,
   syncParamsFromApvts();
 
   const int totalSamples = buffer.getNumSamples();
+  keyboardState.processNextMidiBuffer(midiMessages, 0, totalSamples, true);
+
   float* outL = buffer.getWritePointer(0);
   float* outR = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : outL;
 
@@ -107,10 +120,38 @@ void DspLabSynthProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     synth_.process(outL + currentSample, outR + currentSample,
                    static_cast<size_t>(totalSamples - currentSample));
   }
+
+  // Lock-free telemetry update for UI meters & oscilloscope
+  float blockPeakL = 0.0f;
+  float blockPeakR = 0.0f;
+  uint32_t wIdx = scopeWriteIdx_.load(std::memory_order_relaxed);
+  for (int i = 0; i < totalSamples; ++i) {
+    const float l = outL[i];
+    const float r = outR[i];
+    blockPeakL = std::max(blockPeakL, std::fabs(l));
+    blockPeakR = std::max(blockPeakR, std::fabs(r));
+    if ((i & 1) == 0) { // downsample 2x for wider visual scope window
+      scopeRing_[wIdx & (kScopeSize - 1)].store(0.5f * (l + r), std::memory_order_relaxed);
+      ++wIdx;
+    }
+  }
+  scopeWriteIdx_.store(wIdx, std::memory_order_release);
+
+  float prevL = peakL_.load(std::memory_order_relaxed);
+  while (blockPeakL > prevL && !peakL_.compare_exchange_weak(prevL, blockPeakL, std::memory_order_relaxed)) {}
+  float prevR = peakR_.load(std::memory_order_relaxed);
+  while (blockPeakR > prevR && !peakR_.compare_exchange_weak(prevR, blockPeakR, std::memory_order_relaxed)) {}
+}
+
+void DspLabSynthProcessor::copyScopeSamples(std::array<float, kScopeSize>& dest) const noexcept {
+  const uint32_t head = scopeWriteIdx_.load(std::memory_order_acquire);
+  for (size_t i = 0; i < kScopeSize; ++i) {
+    dest[i] = scopeRing_[(head + i) & (kScopeSize - 1)].load(std::memory_order_relaxed);
+  }
 }
 
 juce::AudioProcessorEditor* DspLabSynthProcessor::createEditor() {
-  return new juce::GenericAudioProcessorEditor(*this);
+  return new DspLabSynthEditor(*this);
 }
 
 void DspLabSynthProcessor::getStateInformation(juce::MemoryBlock& destData) {
