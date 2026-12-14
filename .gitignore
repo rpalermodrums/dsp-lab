@@ -1,0 +1,34 @@
+# Build outputs
+build/
+cmake-build-*/
+out/
+
+# Generated audio & media
+*.wav
+*.aiff
+*.flac
+*.mp3
+
+# Rust
+target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.so
+*.pyd
+dist/
+*.egg-info/
+
+# TypeScript / Node / WASM
+node_modules/
+pkg/
+*.wasm
+
+# IDE & OS
+.DS_Store
+.vscode/
+.idea/
+*.xcodeproj/
+*.xcworkspace/

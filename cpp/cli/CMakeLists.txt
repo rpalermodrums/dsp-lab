@@ -1,0 +1,2 @@
+add_executable(dsp_render_cli render_cli.cpp)
+target_link_libraries(dsp_render_cli PRIVATE dsp_core)

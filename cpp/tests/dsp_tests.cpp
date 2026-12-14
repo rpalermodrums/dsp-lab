@@ -1,0 +1,166 @@
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "dsplab/c_api.h"
+#include "dsplab/oscillator.hpp"
+#include "dsplab/poly_synth.hpp"
+#include "dsplab/svf.hpp"
+
+namespace {
+
+int gFailures = 0;
+
+void check(bool cond, const std::string& msg) {
+  if (!cond) {
+    std::cerr << "[FAIL] " << msg << "\n";
+    ++gFailures;
+  }
+}
+
+void testSvfUnitImpulse() {
+  dsplab::TptSvf lp;
+  lp.prepare(48000.0);
+  lp.setMode(dsplab::SvfMode::Lowpass);
+  lp.setParams(1000.0f, 0.7071f);
+
+  // Sum of impulse response equals DC gain (should be ~1.0 for lowpass)
+  double dcSum = 0.0;
+  float lastSample = 0.0f;
+  for (int i = 0; i < 4096; ++i) {
+    const float y = lp.processSample(i == 0 ? 1.0f : 0.0f);
+    check(std::isfinite(y), "SVF LP produced non-finite sample");
+    dcSum += y;
+    lastSample = y;
+  }
+  check(std::fabs(dcSum - 1.0) < 1e-3, "SVF LP DC gain should be ~1.0, got " + std::to_string(dcSum));
+  check(std::fabs(lastSample) < 1e-6f, "SVF LP impulse tail should decay to ~0");
+
+  dsplab::TptSvf hp;
+  hp.prepare(48000.0);
+  hp.setMode(dsplab::SvfMode::Highpass);
+  hp.setParams(1000.0f, 0.7071f);
+  double hpDcSum = 0.0;
+  for (int i = 0; i < 4096; ++i) {
+    hpDcSum += hp.processSample(i == 0 ? 1.0f : 0.0f);
+  }
+  check(std::fabs(hpDcSum) < 1e-3, "SVF HP DC gain should be ~0.0, got " + std::to_string(hpDcSum));
+}
+
+void testBlockSizeInvariance() {
+  constexpr double kSr = 48000.0;
+  constexpr size_t kTotal = 4096;
+
+  auto renderWithChunks = [&](const std::vector<size_t>& chunkPattern) {
+    dsplab::PolySynth synth;
+    synth.prepare(kSr, 1024);
+    synth.noteOn(60, 0.8f);
+    synth.noteOn(64, 0.7f);
+    synth.noteOn(67, 0.75f);
+
+    std::vector<float> outL(kTotal, 0.0f);
+    std::vector<float> outR(kTotal, 0.0f);
+    size_t pos = 0;
+    size_t idx = 0;
+    while (pos < kTotal) {
+      const size_t n = std::min(chunkPattern[idx % chunkPattern.size()], kTotal - pos);
+      synth.process(outL.data() + pos, outR.data() + pos, n);
+      pos += n;
+      ++idx;
+    }
+    return std::pair{outL, outR};
+  };
+
+  auto [refL, refR] = renderWithChunks({1});
+  auto [b64L, b64R] = renderWithChunks({64});
+  auto [primeL, primeR] = renderWithChunks({13, 257, 7, 193});
+
+  float maxDiff64 = 0.0f;
+  float maxDiffPrime = 0.0f;
+  for (size_t i = 0; i < kTotal; ++i) {
+    maxDiff64 = std::max(maxDiff64, std::fabs(refL[i] - b64L[i]));
+    maxDiff64 = std::max(maxDiff64, std::fabs(refR[i] - b64R[i]));
+    maxDiffPrime = std::max(maxDiffPrime, std::fabs(refL[i] - primeL[i]));
+    maxDiffPrime = std::max(maxDiffPrime, std::fabs(refR[i] - primeR[i]));
+  }
+  check(maxDiff64 < 1e-6f, "Block-size 64 invariance failed, maxDiff=" + std::to_string(maxDiff64));
+  check(maxDiffPrime < 1e-6f, "Prime block-size invariance failed, maxDiff=" + std::to_string(maxDiffPrime));
+}
+
+void testPolyBlepBounds() {
+  dsplab::PolyBlepOscillator osc;
+  osc.prepare(48000.0);
+  for (auto wf : {dsplab::Waveform::Sine, dsplab::Waveform::Saw, dsplab::Waveform::Square}) {
+    osc.setWaveform(wf);
+    for (double freq : {20.0, 440.0, 4000.0, 16000.0}) {
+      osc.setFrequency(freq);
+      osc.reset();
+      for (int i = 0; i < 1024; ++i) {
+        const float s = osc.next();
+        check(std::isfinite(s) && std::fabs(s) <= 1.15f, "Oscillator out of bounds");
+      }
+    }
+  }
+}
+
+void testPathologicalFuzz() {
+  dsplab::PolySynth synth;
+  synth.prepare(48000.0, 256);
+
+  // Trigger 24 notes rapidly to exercise voice stealing on 8 voices
+  for (int n = 36; n < 60; ++n) {
+    synth.noteOn(n, 1.0f);
+  }
+
+  std::vector<float> outL(256), outR(256);
+  dsplab::SynthParams p = synth.params();
+  for (int block = 0; block < 40; ++block) {
+    p.cutoffHz = (block % 2 == 0) ? 20.0f : 20000.0f;
+    p.resonanceQ = (block % 3 == 0) ? 12.0f : 0.5f;
+    p.delayFeedback = 0.92f;
+    synth.setParams(p);
+    synth.process(outL.data(), outR.data(), 256);
+    for (size_t i = 0; i < 256; ++i) {
+      check(std::isfinite(outL[i]) && std::isfinite(outR[i]), "Fuzz produced NaN/Inf");
+      check(std::fabs(outL[i]) < 10.0f && std::fabs(outR[i]) < 10.0f, "Fuzz blew up amplitude");
+    }
+  }
+}
+
+void testCAbi() {
+  dsplab_synth_t* s = dsplab_synth_create(48000.0, 128);
+  check(s != nullptr, "C ABI synth creation failed");
+  dsplab_synth_set_param(s, DSPLAB_PARAM_CUTOFF_HZ, 2400.0f);
+  dsplab_synth_note_on(s, 60, 0.9f);
+
+  float outL[128]{};
+  float outR[128]{};
+  dsplab_synth_process(s, outL, outR, 128);
+
+  float energy = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    check(std::isfinite(outL[i]) && std::isfinite(outR[i]), "C ABI produced non-finite sample");
+    energy += outL[i] * outL[i];
+  }
+  check(energy > 1e-6f, "C ABI synth produced silence after noteOn");
+  dsplab_synth_destroy(s);
+}
+
+} // namespace
+
+int main() {
+  testSvfUnitImpulse();
+  testBlockSizeInvariance();
+  testPolyBlepBounds();
+  testPathologicalFuzz();
+  testCAbi();
+
+  if (gFailures == 0) {
+    std::cout << "[PASS] All dsp_core verification tests passed.\n";
+    return EXIT_SUCCESS;
+  }
+  std::cerr << "[FAIL] " << gFailures << " check(s) failed.\n";
+  return EXIT_FAILURE;
+}
