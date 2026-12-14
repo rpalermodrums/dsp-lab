@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DspLab Synth — Rust WASM AudioWorklet + STFT Spectral FX</title>
+  <style>
+    :root {
+      --bg: #0f1218;
+      --card: #171b24;
+      --border: #272d3a;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --teal: #2dd4bf;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px;
+    }
+    .title { font-size: 18px; font-weight: 700; letter-spacing: 0.03em; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .btn {
+      background: var(--cyan); color: #081018; border: none; border-radius: 8px;
+      padding: 9px 16px; font-weight: 700; font-size: 13px; cursor: pointer;
+    }
+    .btn.secondary {
+      background: #222836; color: var(--text); border: 1px solid var(--border); font-weight: 600;
+    }
+    .btn.secondary:hover { border-color: var(--cyan); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card h2 {
+      margin: 0; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan);
+    }
+    .ctrl { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+    .ctrl-top { display: flex; justify-content: space-between; color: var(--muted); }
+    .ctrl-val { font-family: ui-monospace, monospace; color: var(--text); }
+    input[type="range"] { width: 100%; accent-color: var(--cyan); }
+    select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font-size: 12px;
+    }
+    .scopes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    canvas {
+      width: 100%; height: 110px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      display: block;
+    }
+    .kbd-row { display: flex; gap: 4px; user-select: none; }
+    .key {
+      flex: 1; height: 74px; background: #e2e8f0; color: #0f172a; border-radius: 0 0 6px 6px;
+      display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
+      padding-bottom: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+      transition: background 0.06s;
+    }
+    .key.sharp { background: #1e2430; color: var(--muted); border: 1px solid var(--border); height: 56px; }
+    .key.active { background: var(--teal); color: #042f2e; }
+    .chords { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .status { font-family: ui-monospace, monospace; font-size: 12px; color: var(--teal); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <div class="title">DSPLAB SYNTH — RUST WASM AUDIOWORKLET</div>
+        <div class="sub">8-Voice PolyBLEP · Cytomic TPT SVF · 2x Oversampled Drive · 512-pt 75%-Overlap STFT Spectral FX</div>
+      </div>
+      <div style="display:flex; align-items:center; gap:12px;">
+        <span id="status" class="status">Idle — click Start Audio</span>
+        <button id="btn-start" class="btn">▶ Start Audio</button>
+      </div>
+    </div>
+
+    <!-- Live Scopes -->
+    <div class="scopes">
+      <canvas id="scope-time" width="480" height="110"></canvas>
+      <canvas id="scope-fft" width="480" height="110"></canvas>
+    </div>
+
+    <!-- Synth & Spectral Controls -->
+    <div class="grid">
+      <div class="card">
+        <h2>1. Oscillator &amp; 2x Saturation</h2>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Waveform</span></div>
+          <select id="p-waveform">
+            <option value="0">Sine</option>
+            <option value="1" selected>PolyBLEP Saw</option>
+            <option value="2">PolyBLEP Square</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>2x Oversampled Drive</span><span class="ctrl-val" id="v-drive">1.5x</span></div>
+          <input id="p-drive" type="range" min="1" max="8" step="0.1" value="1.5" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Stereo Delay Mix</span><span class="ctrl-val" id="v-delayMix">25%</span></div>
+          <input id="p-delayMix" type="range" min="0" max="1" step="0.01" value="0.25" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Master Gain</span><span class="ctrl-val" id="v-gain">35%</span></div>
+          <input id="p-gain" type="range" min="0" max="1" step="0.01" value="0.35" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. TPT SVF Filter &amp; Modulation</h2>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Cutoff</span><span class="ctrl-val" id="v-cutoff">1800 Hz</span></div>
+          <input id="p-cutoff" type="range" min="40" max="14000" step="10" value="1800" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Resonance (Q)</span><span class="ctrl-val" id="v-resonance">1.50</span></div>
+          <input id="p-resonance" type="range" min="0.5" max="10" step="0.05" value="1.5" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Filter Env Amount</span><span class="ctrl-val" id="v-filterEnvAmt">0.45</span></div>
+          <input id="p-filterEnvAmt" type="range" min="-1" max="1" step="0.02" value="0.45" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>LFO Rate / Depth</span><span class="ctrl-val" id="v-lfo">1.8 Hz · 15%</span></div>
+          <div style="display:flex; gap:8px;">
+            <input id="p-lfoRate" type="range" min="0.1" max="12" step="0.1" value="1.8" />
+            <input id="p-lfoDepth" type="range" min="0" max="1" step="0.02" value="0.15" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. STFT Spectral FX (512-pt Overlap-Add)</h2>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Spectral Mode</span></div>
+          <select id="p-spectralMode">
+            <option value="0" selected>Off (Zero Latency)</option>
+            <option value="1">Spectral Gate (Bin Threshold)</option>
+            <option value="2">Spectral Freeze (Ambient Pad)</option>
+            <option value="3">Robotize (Zero-Phase Lock)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Gate Threshold</span><span class="ctrl-val" id="v-spectralThreshold">25%</span></div>
+          <input id="p-spectralThreshold" type="range" min="0" max="1" step="0.01" value="0.25" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Spectral Mix</span><span class="ctrl-val" id="v-spectralMix">100%</span></div>
+          <input id="p-spectralMix" type="range" min="0" max="1" step="0.01" value="1.0" />
+        </div>
+        <div class="sub" style="margin-top:auto;">
+          Tip: Play a chord, then switch Spectral Mode to <strong>Spectral Freeze</strong> to lock the harmonics into an infinite drone.
+        </div>
+      </div>
+    </div>
+
+    <!-- Chords + Interactive Keyboard -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <h2>Playable Keyboard (Mouse or Keys A–K)</h2>
+        <div class="chords">
+          <button class="btn secondary" data-chord="48,55,59,64">Cmaj7</button>
+          <button class="btn secondary" data-chord="45,52,55,59,64">Amin9</button>
+          <button class="btn secondary" data-chord="41,48,52,57">Fmaj7</button>
+          <button class="btn secondary" id="btn-panic">All Notes Off</button>
+        </div>
+      </div>
+      <div id="keyboard" class="kbd-row"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    let audioCtx = null;
+    let workletNode = null;
+    let analyser = null;
+    const heldKeys = new Set();
+
+    const notes = [
+      { n: 60, name: "C4", k: "a", sharp: false },
+      { n: 61, name: "C#", k: "w", sharp: true },
+      { n: 62, name: "D4", k: "s", sharp: false },
+      { n: 63, name: "D#", k: "e", sharp: true },
+      { n: 64, name: "E4", k: "d", sharp: false },
+      { n: 65, name: "F4", k: "f", sharp: false },
+      { n: 66, name: "F#", k: "t", sharp: true },
+      { n: 67, name: "G4", k: "g", sharp: false },
+      { n: 68, name: "G#", k: "y", sharp: true },
+      { n: 69, name: "A4", k: "h", sharp: false },
+      { n: 70, name: "A#", k: "u", sharp: true },
+      { n: 71, name: "B4", k: "j", sharp: false },
+      { n: 72, name: "C5", k: "k", sharp: false },
+    ];
+
+    function post(msg) {
+      if (workletNode) workletNode.port.postMessage(msg);
+    }
+
+    async function startAudio() {
+      if (audioCtx) {
+        if (audioCtx.state === "suspended") await audioCtx.resume();
+        return;
+      }
+      const status = document.getElementById("status");
+      status.textContent = "Loading Rust WASM...";
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const wasmBytes = await (await fetch("./pkg-web/dsp_wasm_bg.wasm")).arrayBuffer();
+      await audioCtx.audioWorklet.addModule("./worklet.js");
+
+      workletNode = new AudioWorkletNode(audioCtx, "dsplab-synth-processor", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: { wasmBytes, sampleRate: audioCtx.sampleRate },
+      });
+
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      workletNode.connect(analyser);
+      analyser.connect(audioCtx.destination);
+
+      status.textContent = `Running · ${audioCtx.sampleRate} Hz · 128-frame WASM quantum`;
+      document.getElementById("btn-start").textContent = "● Audio Live";
+      syncAllParams();
+      requestAnimationFrame(drawScopes);
+    }
+
+    document.getElementById("btn-start").addEventListener("click", startAudio);
+
+    function syncAllParams() {
+      post({ type: "waveform", value: Number(document.getElementById("p-waveform").value) });
+      post({ type: "drive", value: Number(document.getElementById("p-drive").value) });
+      post({ type: "delayMix", value: Number(document.getElementById("p-delayMix").value) });
+      post({ type: "gain", value: Number(document.getElementById("p-gain").value) });
+      post({ type: "cutoff", value: Number(document.getElementById("p-cutoff").value) });
+      post({ type: "resonance", value: Number(document.getElementById("p-resonance").value) });
+      post({ type: "filterEnvAmt", value: Number(document.getElementById("p-filterEnvAmt").value) });
+      post({ type: "lfoRate", value: Number(document.getElementById("p-lfoRate").value) });
+      post({ type: "lfoDepth", value: Number(document.getElementById("p-lfoDepth").value) });
+      post({ type: "spectralMode", value: Number(document.getElementById("p-spectralMode").value) });
+      post({ type: "spectralThreshold", value: Number(document.getElementById("p-spectralThreshold").value) });
+      post({ type: "spectralMix", value: Number(document.getElementById("p-spectralMix").value) });
+    }
+
+    const bind = (id, type, fmt) => {
+      const el = document.getElementById(id);
+      el.addEventListener("input", () => {
+        const v = Number(el.value);
+        if (fmt) fmt(v);
+        post({ type, value: v });
+      });
+    };
+    bind("p-waveform", "waveform");
+    bind("p-drive", "drive", v => (document.getElementById("v-drive").textContent = v.toFixed(1) + "x"));
+    bind("p-delayMix", "delayMix", v => (document.getElementById("v-delayMix").textContent = Math.round(v * 100) + "%"));
+    bind("p-gain", "gain", v => (document.getElementById("v-gain").textContent = Math.round(v * 100) + "%"));
+    bind("p-cutoff", "cutoff", v => (document.getElementById("v-cutoff").textContent = Math.round(v) + " Hz"));
+    bind("p-resonance", "resonance", v => (document.getElementById("v-resonance").textContent = v.toFixed(2)));
+    bind("p-filterEnvAmt", "filterEnvAmt", v => (document.getElementById("v-filterEnvAmt").textContent = v.toFixed(2)));
+    const updateLfoLabel = () => {
+      const r = Number(document.getElementById("p-lfoRate").value);
+      const d = Number(document.getElementById("p-lfoDepth").value);
+      document.getElementById("v-lfo").textContent = `${r.toFixed(1)} Hz · ${Math.round(d * 100)}%`;
+    };
+    bind("p-lfoRate", "lfoRate", updateLfoLabel);
+    bind("p-lfoDepth", "lfoDepth", updateLfoLabel);
+    bind("p-spectralMode", "spectralMode");
+    bind("p-spectralThreshold", "spectralThreshold", v => (document.getElementById("v-spectralThreshold").textContent = Math.round(v * 100) + "%"));
+    bind("p-spectralMix", "spectralMix", v => (document.getElementById("v-spectralMix").textContent = Math.round(v * 100) + "%"));
+
+    // Build keyboard
+    const kbd = document.getElementById("keyboard");
+    const keyEls = new Map();
+    notes.forEach(({ n, name, k, sharp }) => {
+      const el = document.createElement("div");
+      el.className = "key" + (sharp ? " sharp" : "");
+      el.innerHTML = `<span>${name}</span><span style="opacity:.6;font-size:10px">${k.toUpperCase()}</span>`;
+      el.addEventListener("pointerdown", async () => {
+        await startAudio();
+        el.classList.add("active");
+        post({ type: "noteOn", note: n, velocity: 0.8 });
+      });
+      const up = () => {
+        el.classList.remove("active");
+        post({ type: "noteOff", note: n });
+      };
+      el.addEventListener("pointerup", up);
+      el.addEventListener("pointerleave", up);
+      kbd.appendChild(el);
+      keyEls.set(k, { n, el });
+    });
+
+    window.addEventListener("keydown", async (e) => {
+      if (e.repeat) return;
+      const entry = keyEls.get(e.key.toLowerCase());
+      if (!entry || heldKeys.has(entry.n)) return;
+      await startAudio();
+      heldKeys.add(entry.n);
+      entry.el.classList.add("active");
+      post({ type: "noteOn", note: entry.n, velocity: 0.8 });
+    });
+    window.addEventListener("keyup", (e) => {
+      const entry = keyEls.get(e.key.toLowerCase());
+      if (!entry) return;
+      heldKeys.delete(entry.n);
+      entry.el.classList.remove("active");
+      post({ type: "noteOff", note: entry.n });
+    });
+
+    document.querySelectorAll("[data-chord]").forEach(btn => {
+      btn.addEventListener("pointerdown", async () => {
+        await startAudio();
+        const chord = btn.dataset.chord.split(",").map(Number);
+        chord.forEach(n => post({ type: "noteOn", note: n, velocity: 0.72 }));
+      });
+      const release = () => {
+        const chord = btn.dataset.chord.split(",").map(Number);
+        chord.forEach(n => post({ type: "noteOff", note: n }));
+      };
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointerleave", release);
+    });
+    document.getElementById("btn-panic").addEventListener("click", () => post({ type: "reset" }));
+
+    // Live Oscilloscope + FFT Spectrum
+    const timeCanvas = document.getElementById("scope-time");
+    const fftCanvas = document.getElementById("scope-fft");
+    const tCtx = timeCanvas.getContext("2d");
+    const fCtx = fftCanvas.getContext("2d");
+
+    function drawScopes() {
+      if (!analyser) return;
+      const timeData = new Float32Array(analyser.fftSize);
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
+      analyser.getFloatTimeDomainData(timeData);
+      analyser.getByteFrequencyData(freqData);
+
+      // Time domain
+      tCtx.clearRect(0, 0, timeCanvas.width, timeCanvas.height);
+      tCtx.strokeStyle = "#272d3a";
+      tCtx.beginPath(); tCtx.moveTo(0, 55); tCtx.lineTo(timeCanvas.width, 55); tCtx.stroke();
+      tCtx.strokeStyle = "#2dd4bf";
+      tCtx.lineWidth = 1.8;
+      tCtx.beginPath();
+      for (let i = 0; i < timeData.length; i++) {
+        const x = (i / (timeData.length - 1)) * timeCanvas.width;
+        const y = 55 - timeData[i] * 48;
+        if (i === 0) tCtx.moveTo(x, y); else tCtx.lineTo(x, y);
+      }
+      tCtx.stroke();
+
+      // FFT spectrum
+      fCtx.clearRect(0, 0, fftCanvas.width, fftCanvas.height);
+      fCtx.fillStyle = "#38bdf8";
+      const bins = 128;
+      const bw = fftCanvas.width / bins;
+      for (let i = 0; i < bins; i++) {
+        const h = (freqData[i] / 255) * (fftCanvas.height - 10);
+        fCtx.fillRect(i * bw, fftCanvas.height - h, Math.max(1, bw - 1), h);
+      }
+
+      requestAnimationFrame(drawScopes);
+    }
+  </script>
+</body>
+</html>

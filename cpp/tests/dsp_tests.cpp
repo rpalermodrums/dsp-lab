@@ -10,6 +10,7 @@
 #include "dsplab/poly_synth.hpp"
 #include "dsplab/saturator.hpp"
 #include "dsplab/spsc_queue.hpp"
+#include "dsplab/stft.hpp"
 #include "dsplab/svf.hpp"
 
 namespace {
@@ -189,6 +190,38 @@ void testZeroPhaseFiltFilt() {
   check(maxSymErr < 1e-5f, "Zero-phase filtfilt impulse response not symmetric: " + std::to_string(maxSymErr));
 }
 
+void testStftColaAndFreeze() {
+  dsplab::StftProcessor stft;
+  stft.prepare(48000.0);
+  stft.setMode(dsplab::SpectralMode::Bypass);
+
+  constexpr size_t kN = 2048;
+  std::vector<float> in(kN), out(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    in[i] = std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f) * 0.7f;
+    out[i] = stft.processSample(in[i]);
+  }
+  float maxErr = 0.0f;
+  for (size_t i = dsplab::StftProcessor::kFftSize + dsplab::StftProcessor::kHopSize; i < kN; ++i) {
+    maxErr = std::max(maxErr, std::fabs(out[i] - in[i - dsplab::StftProcessor::kFftSize]));
+  }
+  check(maxErr < 1e-4f, "STFT COLA reconstruction error too high: " + std::to_string(maxErr));
+
+  stft.reset();
+  stft.setMode(dsplab::SpectralMode::Freeze);
+  stft.setMix(1.0f);
+  for (size_t i = 0; i < 1024; ++i) {
+    (void)stft.processSample(std::sin(2.0f * 3.14159265f * 330.0f * static_cast<float>(i) / 48000.0f));
+  }
+  float energy = 0.0f;
+  for (size_t i = 0; i < 1024; ++i) {
+    const float y = stft.processSample(0.0f);
+    check(std::isfinite(y), "STFT Freeze produced non-finite sample");
+    energy += y * y;
+  }
+  check(energy > 1.0f, "STFT Freeze should sustain energy on silence");
+}
+
 } // namespace
 
 int main() {
@@ -200,6 +233,7 @@ int main() {
   testSpscQueue();
   testOversampledSaturator();
   testZeroPhaseFiltFilt();
+  testStftColaAndFreeze();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

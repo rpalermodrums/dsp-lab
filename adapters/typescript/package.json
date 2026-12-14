@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "demo": "node src/demo-node.ts"
+    "demo": "node src/demo-node.ts",
+    "web-demo": "node web-demo/serve.mjs"
   }
 }

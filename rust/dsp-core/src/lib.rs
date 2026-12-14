@@ -6,6 +6,7 @@ pub mod oscillator;
 pub mod poly_synth;
 pub mod saturator;
 pub mod smoother;
+pub mod stft;
 pub mod svf;
 
 pub use adsr::AdsrEnvelope;
@@ -16,4 +17,5 @@ pub use oscillator::{PolyBlepOscillator, Waveform};
 pub use poly_synth::{PolySynth, SynthParams};
 pub use saturator::OversampledSaturator;
 pub use smoother::OnePoleSmoother;
+pub use stft::{SpectralMode, StftProcessor};
 pub use svf::{SvfMode, TptSvf};
