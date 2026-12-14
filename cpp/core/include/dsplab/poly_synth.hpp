@@ -8,7 +8,9 @@
 
 #include "dsplab/adsr.hpp"
 #include "dsplab/delay.hpp"
+#include "dsplab/lfo.hpp"
 #include "dsplab/oscillator.hpp"
+#include "dsplab/saturator.hpp"
 #include "dsplab/smoother.hpp"
 #include "dsplab/svf.hpp"
 
@@ -18,6 +20,10 @@ struct SynthParams {
   Waveform waveform = Waveform::Saw;
   float cutoffHz = 1800.0f;
   float resonanceQ = 1.5f;
+  float filterEnvAmount = 0.45f; // -1.0 .. +1.0 (±4 octaves)
+  float lfoRateHz = 1.8f;        // 0.05 .. 15.0 Hz
+  float lfoDepth = 0.15f;        // 0.0 .. 1.0 (±2 octaves)
+  float drive = 1.5f;            // 1.0 .. 8.0 (2x oversampled tanh)
   float attackSec = 0.01f;
   float decaySec = 0.18f;
   float sustainLevel = 0.65f;
@@ -28,7 +34,8 @@ struct SynthParams {
   float masterGain = 0.35f;
 };
 
-/// 8-voice polyphonic subtractive synth (PolyBLEP + TPT SVF + ADSR + Stereo Delay).
+/// 8-voice polyphonic subtractive synth:
+/// PolyBLEP -> TPT SVF (with Env + LFO cutoff mod) -> 2x Oversampled Drive -> Stereo Delay.
 /// Zero allocations and zero locks inside process().
 class PolySynth {
 public:
@@ -47,11 +54,16 @@ public:
       v.age = 0;
     }
 
+    lfo_.prepare(sampleRate_);
+    saturator_.prepare(sampleRate_);
     delayL_.prepare(sampleRate_, 2.0f);
     delayR_.prepare(sampleRate_, 2.0f);
 
     cutoffSmoother_.prepare(sampleRate_, 12.0f);
     qSmoother_.prepare(sampleRate_, 12.0f);
+    envAmtSmoother_.prepare(sampleRate_, 12.0f);
+    lfoDepthSmoother_.prepare(sampleRate_, 12.0f);
+    driveSmoother_.prepare(sampleRate_, 12.0f);
     gainSmoother_.prepare(sampleRate_, 10.0f);
     delayTimeSmoother_.prepare(sampleRate_, 25.0f);
     delayMixSmoother_.prepare(sampleRate_, 10.0f);
@@ -68,10 +80,15 @@ public:
       v.midiNote = -1;
       v.age = 0;
     }
+    lfo_.reset();
+    saturator_.reset();
     delayL_.reset();
     delayR_.reset();
     cutoffSmoother_.reset(params_.cutoffHz);
     qSmoother_.reset(params_.resonanceQ);
+    envAmtSmoother_.reset(params_.filterEnvAmount);
+    lfoDepthSmoother_.reset(params_.lfoDepth);
+    driveSmoother_.reset(params_.drive);
     gainSmoother_.reset(params_.masterGain);
     delayTimeSmoother_.reset(params_.delayTimeSec);
     delayMixSmoother_.reset(params_.delayMix);
@@ -82,6 +99,10 @@ public:
     params_ = p;
     cutoffSmoother_.setTarget(std::clamp(p.cutoffHz, 20.0f, static_cast<float>(sampleRate_ * 0.45)));
     qSmoother_.setTarget(std::clamp(p.resonanceQ, 0.5f, 12.0f));
+    envAmtSmoother_.setTarget(std::clamp(p.filterEnvAmount, -1.0f, 1.0f));
+    lfo_.setRateHz(p.lfoRateHz);
+    lfoDepthSmoother_.setTarget(std::clamp(p.lfoDepth, 0.0f, 1.0f));
+    driveSmoother_.setTarget(std::clamp(p.drive, 1.0f, 8.0f));
     gainSmoother_.setTarget(std::clamp(p.masterGain, 0.0f, 1.5f));
     delayTimeSmoother_.setTarget(std::clamp(p.delayTimeSec, 0.01f, 1.5f));
     delayMixSmoother_.setTarget(std::clamp(p.delayMix, 0.0f, 1.0f));
@@ -100,14 +121,12 @@ public:
     }
     Voice* chosen = nullptr;
 
-    // 1. Reuse an idle voice if available
     for (auto& v : voices_) {
       if (!v.env.isActive()) {
         chosen = &v;
         break;
       }
     }
-    // 2. Otherwise steal the oldest active voice
     if (!chosen) {
       chosen = &voices_[0];
       for (auto& v : voices_) {
@@ -140,10 +159,14 @@ public:
   /// Renders stereo non-interleaved output into outL and outR (overwrites buffers).
   void process(float* outL, float* outR, size_t numFrames) noexcept {
     const float fb = std::clamp(params_.delayFeedback, 0.0f, 0.92f);
+    const float maxCutoff = static_cast<float>(sampleRate_ * 0.45);
 
     for (size_t i = 0; i < numFrames; ++i) {
-      const float cutoff = cutoffSmoother_.next();
+      const float baseCutoff = cutoffSmoother_.next();
       const float q = qSmoother_.next();
+      const float envAmt = envAmtSmoother_.next();
+      const float lfoMod = lfo_.next() * lfoDepthSmoother_.next() * 2.0f; // ±2 octaves
+      const float drive = driveSmoother_.next();
       const float gain = gainSmoother_.next();
       const float delaySec = delayTimeSmoother_.next();
       const float mix = delayMixSmoother_.next();
@@ -153,12 +176,16 @@ public:
         if (!v.env.isActive()) continue;
         const float envVal = v.env.next();
         const float raw = v.osc.next() * v.velocity * envVal;
-        v.filter.setParams(cutoff, q);
+
+        // Exponential octave modulation (Env + LFO) -> musical pitch-proportional sweeps
+        const float octaves = envVal * envAmt * 4.0f + lfoMod;
+        const float modCutoff = std::clamp(baseCutoff * std::exp2(octaves), 20.0f, maxCutoff);
+        v.filter.setParams(modCutoff, q);
         sum += v.filter.processSample(raw);
       }
 
-      // Soft-clip sum lightly to keep extreme chord + resonance stacks musical
-      const float dry = std::tanh(sum * 0.5f) * gain;
+      // 2x oversampled soft saturation + master gain
+      const float dry = saturator_.processSample(sum * 0.45f, drive) * gain;
 
       // Stereo delay with slight R-channel offset for natural width
       const float delayedL = delayL_.readSeconds(delaySec);
@@ -188,11 +215,16 @@ private:
   std::array<Voice, kMaxVoices> voices_{};
   uint64_t noteCounter_ = 0;
 
+  SineLfo lfo_;
+  OversampledSaturator saturator_;
   FractionalDelayLine delayL_;
   FractionalDelayLine delayR_;
 
   OnePoleSmoother cutoffSmoother_;
   OnePoleSmoother qSmoother_;
+  OnePoleSmoother envAmtSmoother_;
+  OnePoleSmoother lfoDepthSmoother_;
+  OnePoleSmoother driveSmoother_;
   OnePoleSmoother gainSmoother_;
   OnePoleSmoother delayTimeSmoother_;
   OnePoleSmoother delayMixSmoother_;

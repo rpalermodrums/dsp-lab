@@ -20,7 +20,11 @@ typedef enum dsplab_param_id {
   DSPLAB_PARAM_DELAY_TIME_SEC = 7,
   DSPLAB_PARAM_DELAY_FEEDBACK = 8,
   DSPLAB_PARAM_DELAY_MIX = 9,
-  DSPLAB_PARAM_MASTER_GAIN = 10
+  DSPLAB_PARAM_MASTER_GAIN = 10,
+  DSPLAB_PARAM_FILTER_ENV_AMT = 11,
+  DSPLAB_PARAM_LFO_RATE_HZ = 12,
+  DSPLAB_PARAM_LFO_DEPTH = 13,
+  DSPLAB_PARAM_DRIVE = 14
 } dsplab_param_id_t;
 
 dsplab_synth_t* dsplab_synth_create(double sample_rate, size_t max_block_size);

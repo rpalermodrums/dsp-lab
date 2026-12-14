@@ -81,9 +81,13 @@ DspLabSynthEditor::DspLabSynthEditor(DspLabSynthProcessor& proc)
   waveformLabel_.setColour(juce::Label::textColourId, kTextMuted);
   addAndMakeVisible(waveformLabel_);
 
+  setupKnob(driveKnob_, "drive", "DRIVE 2x");
   setupKnob(gainKnob_, "gain", "GAIN");
   setupKnob(cutoffKnob_, "cutoff", "CUTOFF");
-  setupKnob(resonanceKnob_, "resonance", "RESONANCE");
+  setupKnob(resonanceKnob_, "resonance", "RESO Q");
+  setupKnob(filterEnvKnob_, "filterEnvAmt", "ENV AMT");
+  setupKnob(lfoRateKnob_, "lfoRate", "LFO HZ");
+  setupKnob(lfoDepthKnob_, "lfoDepth", "LFO MOD");
   setupKnob(attackKnob_, "attack", "ATTACK");
   setupKnob(decayKnob_, "decay", "DECAY");
   setupKnob(sustainKnob_, "sustain", "SUSTAIN");
@@ -92,12 +96,12 @@ DspLabSynthEditor::DspLabSynthEditor(DspLabSynthProcessor& proc)
   setupKnob(delayFeedbackKnob_, "delayFeedback", "FEEDBACK");
   setupKnob(delayMixKnob_, "delayMix", "MIX");
 
-  keyboard_.setKeyWidth(24.0f);
+  keyboard_.setKeyWidth(25.0f);
   keyboard_.setAvailableRange(36, 84);
   keyboard_.setLowestVisibleKey(48);
   addAndMakeVisible(keyboard_);
 
-  setSize(820, 470);
+  setSize(900, 480);
   startTimerHz(30);
 }
 
@@ -158,9 +162,9 @@ void DspLabSynthEditor::paint(juce::Graphics& g) {
              header.removeFromLeft(360), juce::Justification::centredLeft);
 
   // Section cards
-  drawSectionCard(g, oscBounds_, "OSCILLATOR & OUTPUT");
-  drawSectionCard(g, filterBounds_, "TPT SVF FILTER");
-  drawSectionCard(g, envBounds_, "AMP ENVELOPE (ADSR)");
+  drawSectionCard(g, oscBounds_, "OSC & 2x SATURATION");
+  drawSectionCard(g, filterBounds_, "TPT SVF FILTER & MODULATION");
+  drawSectionCard(g, envBounds_, "AMP / FILTER ENVELOPE (ADSR)");
   drawSectionCard(g, delayBounds_, "STEREO DELAY");
 
   // Live Oscilloscope
@@ -226,7 +230,7 @@ void DspLabSynthEditor::resized() {
   area.removeFromTop(10);
   auto bottomRow = area;
 
-  oscBounds_ = topRow.removeFromLeft(topRow.getWidth() / 2 - 5);
+  oscBounds_ = topRow.removeFromLeft(static_cast<int>(static_cast<float>(topRow.getWidth()) * 0.42f) - 5);
   topRow.removeFromLeft(10);
   filterBounds_ = topRow;
 
@@ -240,20 +244,26 @@ void DspLabSynthEditor::resized() {
     k.slider.setBounds(cell);
   };
 
-  // Oscillator card contents
-  auto oscInner = oscBounds_.reduced(12, 10);
+  // Oscillator & Saturation card contents
+  auto oscInner = oscBounds_.reduced(10, 10);
   oscInner.removeFromTop(22);
-  auto wfCell = oscInner.removeFromLeft(oscInner.getWidth() / 2).reduced(8, 12);
-  waveformLabel_.setBounds(wfCell.removeFromTop(18));
+  const int oscColW = oscInner.getWidth() / 3;
+  auto wfCell = oscInner.removeFromLeft(oscColW).reduced(4, 14);
+  waveformLabel_.setBounds(wfCell.removeFromTop(16));
   wfCell.removeFromTop(8);
   waveformBox_.setBounds(wfCell.removeFromTop(30));
-  placeKnob(gainKnob_, oscInner.reduced(6, 0));
+  placeKnob(driveKnob_, oscInner.removeFromLeft(oscColW).reduced(3, 0));
+  placeKnob(gainKnob_, oscInner.reduced(3, 0));
 
-  // Filter card contents
-  auto fltInner = filterBounds_.reduced(12, 10);
+  // Filter & Modulation card contents (5 knobs)
+  auto fltInner = filterBounds_.reduced(10, 10);
   fltInner.removeFromTop(22);
-  placeKnob(cutoffKnob_, fltInner.removeFromLeft(fltInner.getWidth() / 2).reduced(6, 0));
-  placeKnob(resonanceKnob_, fltInner.reduced(6, 0));
+  const int fltColW = fltInner.getWidth() / 5;
+  placeKnob(cutoffKnob_, fltInner.removeFromLeft(fltColW).reduced(2, 0));
+  placeKnob(resonanceKnob_, fltInner.removeFromLeft(fltColW).reduced(2, 0));
+  placeKnob(filterEnvKnob_, fltInner.removeFromLeft(fltColW).reduced(2, 0));
+  placeKnob(lfoRateKnob_, fltInner.removeFromLeft(fltColW).reduced(2, 0));
+  placeKnob(lfoDepthKnob_, fltInner.reduced(2, 0));
 
   // Envelope card contents
   auto envInner = envBounds_.reduced(12, 10);

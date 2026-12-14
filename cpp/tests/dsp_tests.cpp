@@ -5,8 +5,11 @@
 #include <vector>
 
 #include "dsplab/c_api.h"
+#include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/poly_synth.hpp"
+#include "dsplab/saturator.hpp"
+#include "dsplab/spsc_queue.hpp"
 #include "dsplab/svf.hpp"
 
 namespace {
@@ -148,6 +151,44 @@ void testCAbi() {
   dsplab_synth_destroy(s);
 }
 
+void testSpscQueue() {
+  dsplab::SpscQueue<int, 8> q; // usable capacity = 7
+  for (int i = 0; i < 7; ++i) {
+    check(q.tryPush(i * 10), "SpscQueue push should succeed");
+  }
+  check(!q.tryPush(999), "SpscQueue should report full at capacity - 1");
+
+  int val = -1;
+  for (int i = 0; i < 7; ++i) {
+    check(q.tryPop(val) && val == i * 10, "SpscQueue FIFO pop mismatch");
+  }
+  check(!q.tryPop(val), "SpscQueue should be empty");
+}
+
+void testOversampledSaturator() {
+  dsplab::OversampledSaturator sat;
+  sat.prepare(48000.0);
+  for (int i = 0; i < 512; ++i) {
+    const float x = std::sin(2.0f * 3.1415926f * 440.0f * static_cast<float>(i) / 48000.0f) * 2.0f;
+    const float y = sat.processSample(x, 6.0f);
+    check(std::isfinite(y) && std::fabs(y) <= 1.2f, "OversampledSaturator out of bounds");
+  }
+}
+
+void testZeroPhaseFiltFilt() {
+  constexpr size_t kN = 512;
+  constexpr size_t kMid = kN / 2;
+  std::vector<float> ir(kN, 0.0f);
+  ir[kMid] = 1.0f;
+  dsplab::zeroPhaseFiltFilt(ir, 48000.0, 1500.0f, 1.0f, dsplab::SvfMode::Lowpass);
+
+  float maxSymErr = 0.0f;
+  for (size_t k = 1; k < 100; ++k) {
+    maxSymErr = std::max(maxSymErr, std::fabs(ir[kMid - k] - ir[kMid + k]));
+  }
+  check(maxSymErr < 1e-5f, "Zero-phase filtfilt impulse response not symmetric: " + std::to_string(maxSymErr));
+}
+
 } // namespace
 
 int main() {
@@ -156,6 +197,9 @@ int main() {
   testPolyBlepBounds();
   testPathologicalFuzz();
   testCAbi();
+  testSpscQueue();
+  testOversampledSaturator();
+  testZeroPhaseFiltFilt();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

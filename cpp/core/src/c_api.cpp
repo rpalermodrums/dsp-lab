@@ -46,6 +46,10 @@ void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, floa
     case DSPLAB_PARAM_DELAY_FEEDBACK: p.delayFeedback = value; break;
     case DSPLAB_PARAM_DELAY_MIX:      p.delayMix = value; break;
     case DSPLAB_PARAM_MASTER_GAIN:    p.masterGain = value; break;
+    case DSPLAB_PARAM_FILTER_ENV_AMT: p.filterEnvAmount = value; break;
+    case DSPLAB_PARAM_LFO_RATE_HZ:    p.lfoRateHz = value; break;
+    case DSPLAB_PARAM_LFO_DEPTH:      p.lfoDepth = value; break;
+    case DSPLAB_PARAM_DRIVE:          p.drive = value; break;
   }
   synth->impl.setParams(p);
 }

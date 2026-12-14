@@ -43,11 +43,15 @@ private:
   juce::ComboBox waveformBox_;
   juce::Label waveformLabel_;
   std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> waveformAttachment_;
+  KnobControl driveKnob_;
   KnobControl gainKnob_;
 
-  // Filter (TPT SVF)
+  // Filter & Modulation (TPT SVF + Env + LFO)
   KnobControl cutoffKnob_;
   KnobControl resonanceKnob_;
+  KnobControl filterEnvKnob_;
+  KnobControl lfoRateKnob_;
+  KnobControl lfoDepthKnob_;
 
   // Envelope (ADSR)
   KnobControl attackKnob_;

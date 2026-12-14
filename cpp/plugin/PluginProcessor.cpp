@@ -23,6 +23,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout DspLabSynthProcessor::create
       juce::NormalisableRange<float>(0.5f, 10.0f, 0.01f, 0.5f), 1.5f,
       juce::AudioParameterFloatAttributes().withLabel("Q")));
   params.push_back(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"filterEnvAmt", 1}, "Env Amt",
+      juce::NormalisableRange<float>(-1.0f, 1.0f, 0.01f), 0.45f));
+  params.push_back(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"lfoRate", 1}, "LFO Rate",
+      juce::NormalisableRange<float>(0.05f, 15.0f, 0.01f, 0.4f), 1.8f,
+      juce::AudioParameterFloatAttributes().withLabel("Hz")));
+  params.push_back(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"lfoDepth", 1}, "LFO Depth",
+      juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.15f));
+  params.push_back(std::make_unique<juce::AudioParameterFloat>(
+      juce::ParameterID{"drive", 1}, "Drive",
+      juce::NormalisableRange<float>(1.0f, 8.0f, 0.05f, 0.6f), 1.5f));
+  params.push_back(std::make_unique<juce::AudioParameterFloat>(
       juce::ParameterID{"attack", 1}, "Attack",
       juce::NormalisableRange<float>(0.002f, 2.0f, 0.001f, 0.4f), 0.01f,
       juce::AudioParameterFloatAttributes().withLabel("s")));
@@ -74,6 +87,10 @@ void DspLabSynthProcessor::syncParamsFromApvts() noexcept {
       static_cast<int>(apvts.getRawParameterValue("waveform")->load()));
   p.cutoffHz = apvts.getRawParameterValue("cutoff")->load();
   p.resonanceQ = apvts.getRawParameterValue("resonance")->load();
+  p.filterEnvAmount = apvts.getRawParameterValue("filterEnvAmt")->load();
+  p.lfoRateHz = apvts.getRawParameterValue("lfoRate")->load();
+  p.lfoDepth = apvts.getRawParameterValue("lfoDepth")->load();
+  p.drive = apvts.getRawParameterValue("drive")->load();
   p.attackSec = apvts.getRawParameterValue("attack")->load();
   p.decaySec = apvts.getRawParameterValue("decay")->load();
   p.sustainLevel = apvts.getRawParameterValue("sustain")->load();
