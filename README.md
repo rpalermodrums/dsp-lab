@@ -54,8 +54,9 @@ presets/             Canonical dsplab.preset/v1 JSON factory & voicing/MPE refer
   - Cross-platform `rust/dsp-rt` (`cpal`) and macOS CoreAudio `cpp/engine/dsp_rt_engine` standalone real-time engines with lock-free command queues, callback jitter/xrun telemetry, and `--self-test` verification.
   - Wait-free `SpscRingBuffer<T, N>` & `TripleBuffer<T>`, Rust `rt_no_alloc` counting-allocator test harness, and C++ `[[clang::nonblocking]]` (`DSPLAB_NONBLOCKING`) + optional Clang RTSan (`-DDSP_LAB_ENABLE_RTSAN=ON`).
 - **Polyglot Tooling & Interactive Web Studio**
-  - **Python (`adapters/python/`):** `PolySynthEngine` (typed properties, channel-scoped MPE `note_on_ch`/`note_off_ch`/`set_ch_expression`, `get_param`, `set_sustain`, `panic`, `seek_flush` + `backend="rust"|"cpp"`), `StereoFxEngine` (2-in/2-out FX + dynamic `bypass_mask` + `latency_samples`/`tail_samples`), `SampleZonePlayer` (`[start_frame, end_frame)` + choke groups + `velocity_sensitivity`), `dsplab_reference/v1` multi-timbral reference renderer (`qn_to_frame`, `midi_reference_render_wav`, `midi_reference_compare_wavs`), Pocket-contract offline adapters (`capabilities_list`, `resample_wav`, `warp_wav_with_preroll`, `measure_aural_buffers`, `measure_aural_wav`, `extract_stem_mid_side_eq`), offline `RenderEngine`, `ProcessorChain`, `StreamingWavWriter`, and `dsplab.preset/v1` loader.
-  - **Browser Demo (`adapters/typescript/web-demo/`):** `AudioWorklet` WASM synth with `SharedArrayBuffer` lock-free oscilloscope (`Atomics` + `COOP`/`COEP` headers, automatic `AnalyserNode` fallback), **8x8 FDN Reverb & Stereo Chorus** controls, **Sustain Hold (`CC64` / Shift)** toggle + Panic, `AudioParam` descriptors, WebMIDI (Notes, CC 64/74/71, Pitch Bend, Aftertouch), interactive **X/Y Expressive Pad**, factory presets, and URL-hash patch sharing.
+  - **Python (`adapters/python/`):** `PolySynthEngine` (typed properties, channel-scoped MPE `note_on_ch`/`note_off_ch`/`set_ch_expression`, `get_param`, `set_sustain`, `panic`, `seek_flush` + `backend="rust"|"cpp"`), `StereoFxEngine` (2-in/2-out FX + dynamic `bypass_mask` + `latency_samples`/`tail_samples`), `SampleZonePlayer` (`[start_frame, end_frame)` + choke groups + `velocity_sensitivity`), `MusicalTransportEngine` (`dsplab_transport_e9/v1` zero-drift dual-clock transport, human MIDI takeover & XRUN recovery), `ClaspGateway` / `start_clasp_workbench` (`dsplab_clasp_workbench/v1`), `dsplab_reference/v1` multi-timbral reference renderer (`qn_to_frame`, `midi_reference_render_wav`, `midi_reference_compare_wavs`), Pocket-contract offline adapters (`capabilities_list`, `resample_wav`, `warp_wav_with_preroll`, `measure_aural_buffers`, `measure_aural_wav`, `extract_stem_mid_side_eq`), offline `RenderEngine`, `ProcessorChain`, `StreamingWavWriter`, and `dsplab.preset/v1` loader.
+  - **Browser Studio (`adapters/typescript/web-demo/`):** `AudioWorklet` WASM synth with `SharedArrayBuffer` lock-free oscilloscope (`Atomics` + `COOP`/`COEP` headers, automatic `AnalyserNode` fallback), **8x8 FDN Reverb & Stereo Chorus** controls, **Sustain Hold (`CC64` / Shift)** toggle + Panic, `AudioParam` descriptors, WebMIDI (Notes, CC 64/74/71, Pitch Bend, Aftertouch), interactive **X/Y Expressive Pad**, factory presets, and URL-hash patch sharing.
+  - **Clasp Voicing & Pad-Kit Audition Workbench (`adapters/typescript/clasp-bench/`):** Layer-4 loopback UI paired with `dsplab_py.clasp_gateway` (`:8788`), separating live `AudioWorklet` WASM previews from sealed offline `dsplab_reference/v1` WAV renders and attributed `dsplab.clasp-listening-report/v1` verdicts.
 
 ## Quick Commands
 
@@ -113,8 +114,8 @@ cmake --build build-plugin --parallel
 ### Python FFI Parity, DSP Quality, Pocket Gates `E3`–`E7`/`E9` & Clasp Loopback Workbench
 
 ```bash
-# Ensure C++ and Rust shared libraries are built
-cmake --build build-plugin --target dsp_core_shared
+# Ensure C++ and Rust shared libraries are built (works from offline `build` or `build-plugin`)
+cmake --build build --target dsp_core_shared
 (cd rust && cargo build --release -p dsp-ffi)
 
 # Run C++ vs. Rust sample-parity check, 14-part DSP quality suite (a)-(n), Wave 6 Gates E3-E7, and Wave 7 Gate E9 + Clasp suite
