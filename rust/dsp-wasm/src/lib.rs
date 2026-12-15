@@ -49,6 +49,17 @@ impl WasmPolySynth {
         self.synth.note_off(midi_note);
     }
 
+    pub fn set_note_expression(
+        &mut self,
+        midi_note: i32,
+        pitch_bend_semis: f32,
+        timbre: f32,
+        pressure: f32,
+    ) {
+        self.synth
+            .set_note_expression(midi_note, pitch_bend_semis, timbre, pressure);
+    }
+
     pub fn set_waveform(&mut self, wf: u8) {
         let mut p = self.synth.params();
         p.waveform = Waveform::from(wf);

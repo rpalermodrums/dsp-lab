@@ -2,8 +2,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use dsp_core::{
-    FilterType, FixedModMatrix, LadderFilter, ModDest, ModSource, PolySynth, SpectralMode,
-    SpscRingBuffer, StftProcessor, TripleBuffer,
+    DspNode, FilterType, FixedModMatrix, KarplusStrongString, LadderFilter, ModDest, ModSource,
+    PolySynth, Series, SpectralMode, SpscRingBuffer, StftProcessor, SvfMode, TptSvf, TripleBuffer,
+    WdfDiodeClipper,
 };
 
 struct CountingAlloc;
@@ -226,4 +227,96 @@ fn rt_spsc_ring_buffer_and_triple_buffer_zero_alloc() {
             assert_eq!(v, (i + 1) as f32);
         }
     });
+}
+
+#[test]
+fn rt_wdf_clipper_zero_alloc() {
+    let mut wdf = WdfDiodeClipper::new();
+    wdf.prepare(48_000.0);
+    wdf.set_drive(8.0);
+    wdf.set_cutoff(4_000.0);
+
+    let mut acc = 0.0_f32;
+    assert_no_alloc("WdfDiodeClipper set_drive/set_cutoff/process_sample", || {
+        for i in 0..2048 {
+            if i % 256 == 0 {
+                wdf.set_drive(4.0 + (i as f32 / 256.0));
+                wdf.set_cutoff(2_000.0 + (i as f32));
+            }
+            let x = ((i as f32) * 0.07).sin();
+            acc += wdf.process_sample(x);
+        }
+    });
+    assert!(acc.is_finite());
+}
+
+#[test]
+fn rt_karplus_strong_zero_alloc() {
+    let mut ks = KarplusStrongString::new();
+    ks.prepare(48_000.0);
+
+    let mut acc = 0.0_f32;
+    assert_no_alloc("KarplusStrongString pluck/process_sample", || {
+        ks.pluck(220.0, 0.85);
+        for _ in 0..2048 {
+            acc += ks.process_sample();
+        }
+        ks.pluck(330.0, 0.75);
+        for _ in 0..2048 {
+            acc += ks.process_sample();
+        }
+    });
+    assert!(acc.is_finite());
+}
+
+#[test]
+fn rt_series_svf_wdf_zero_alloc() {
+    let mut svf = TptSvf::default();
+    svf.set_mode(SvfMode::Lowpass);
+    svf.set_params(1_800.0, 1.4);
+    let mut wdf = WdfDiodeClipper::new();
+    wdf.set_drive(6.0);
+    wdf.set_cutoff(6_000.0);
+
+    let mut chain = Series::new(svf, wdf);
+    chain.prepare(48_000.0);
+
+    let mut buf = [0.0_f32; 256];
+    for (i, s) in buf.iter_mut().enumerate() {
+        *s = ((i as f32) * 0.05).sin() * 0.8;
+    }
+
+    assert_no_alloc("Series<TptSvf, WdfDiodeClipper>::process_block", || {
+        for _ in 0..16 {
+            chain.process_block(&mut buf);
+        }
+    });
+    assert!(buf.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn rt_mpe_note_expression_zero_alloc() {
+    let mut synth = PolySynth::new();
+    synth.prepare(48_000.0, 256);
+
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+
+    assert_no_alloc("PolySynth MPE set_note_expression + process", || {
+        synth.note_on(60, 0.8);
+        synth.note_on(64, 0.75);
+        for i in 0..8 {
+            let bend = -2.0 + (i as f32) * 0.5;
+            let timbre = -0.5 + (i as f32) * 0.15;
+            let pressure = (i as f32) * 0.12;
+            synth.set_note_expression(60, bend, timbre, pressure);
+            synth.set_note_expression(64, -bend * 0.5, -timbre, pressure * 0.5);
+            synth.process(&mut out_l, &mut out_r);
+        }
+        synth.note_off(60);
+        synth.note_off(64);
+        synth.process(&mut out_l, &mut out_r);
+    });
+    assert!(out_l.iter().all(|x| x.is_finite()));
+    assert!(out_r.iter().all(|x| x.is_finite()));
 }

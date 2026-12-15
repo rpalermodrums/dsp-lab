@@ -43,6 +43,20 @@ pub unsafe extern "C" fn dsplab_synth_note_off(synth: *mut DspLabSynth, midi_not
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_set_note_expression(
+    synth: *mut DspLabSynth,
+    midi_note: i32,
+    pitch_bend_semis: f32,
+    timbre: f32,
+    pressure: f32,
+) {
+    if let Some(s) = synth.as_mut() {
+        s.inner
+            .set_note_expression(midi_note, pitch_bend_semis, timbre, pressure);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dsplab_synth_set_param(synth: *mut DspLabSynth, param: u32, value: f32) {
     if let Some(s) = synth.as_mut() {
         let mut p = s.inner.params();

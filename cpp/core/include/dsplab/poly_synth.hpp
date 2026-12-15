@@ -67,6 +67,10 @@ public:
       v.env.prepare(sampleRate_);
       v.active = false;
       v.midiNote = -1;
+      v.baseFreqHz = 440.0;
+      v.pitchBendSemis = 0.0f;
+      v.timbre = 0.0f;
+      v.pressure = 0.0f;
       v.age = 0;
     }
 
@@ -98,6 +102,10 @@ public:
       v.env.reset();
       v.active = false;
       v.midiNote = -1;
+      v.baseFreqHz = 440.0;
+      v.pitchBendSemis = 0.0f;
+      v.timbre = 0.0f;
+      v.pressure = 0.0f;
       v.age = 0;
     }
     lfo_.reset();
@@ -180,6 +188,10 @@ public:
 
     const double freq = 440.0 * std::pow(2.0, (static_cast<double>(midiNote) - 69.0) / 12.0);
     chosen->midiNote = midiNote;
+    chosen->baseFreqHz = freq;
+    chosen->pitchBendSemis = 0.0f;
+    chosen->timbre = 0.0f;
+    chosen->pressure = 0.0f;
     chosen->velocity = std::clamp(velocity, 0.0f, 1.0f);
     chosen->age = ++noteCounter_;
     chosen->active = true;
@@ -204,6 +216,23 @@ public:
     }
   }
 
+  /// Per-note MPE expression:
+  /// - pitchBendSemis: pitch offset in semitones (default 0.0)
+  /// - timbre: -1.0 .. +1.0 (±2 octaves filter cutoff offset, default 0.0)
+  /// - pressure: 0.0 .. 1.0 (gain and filter resonance boost, default 0.0)
+  void setNoteExpression(int midiNote, float pitchBendSemis, float timbre, float pressure) noexcept {
+    const float clampedBend = std::clamp(pitchBendSemis, -48.0f, 48.0f);
+    const float clampedTimbre = std::clamp(timbre, -1.0f, 1.0f);
+    const float clampedPressure = std::clamp(pressure, 0.0f, 1.0f);
+    for (auto& v : voices_) {
+      if (v.env.isActive() && v.midiNote == midiNote) {
+        v.pitchBendSemis = clampedBend;
+        v.timbre = clampedTimbre;
+        v.pressure = clampedPressure;
+      }
+    }
+  }
+
   /// Renders stereo non-interleaved output into outL and outR (overwrites buffers).
   void process(float* outL, float* outR, size_t numFrames) noexcept DSPLAB_NONBLOCKING {
     const float fb = std::clamp(params_.delayFeedback, 0.0f, 0.92f);
@@ -223,24 +252,30 @@ public:
       float sumR = 0.0f;
       for (auto& v : voices_) {
         if (!v.env.isActive()) continue;
+        if (v.pitchBendSemis != 0.0f) {
+          v.osc.setFrequency(v.baseFreqHz * std::pow(2.0, static_cast<double>(v.pitchBendSemis) / 12.0));
+        } else {
+          v.osc.setFrequency(v.baseFreqHz);
+        }
         const float envVal = v.env.next();
         const StereoSample oscSample = v.osc.next();
-        const float amp = v.velocity * envVal;
+        const float amp = v.velocity * envVal * (1.0f + v.pressure * 0.5f);
         const float rawL = oscSample.left * amp;
         const float rawR = oscSample.right * amp;
 
-        // Exponential octave modulation (Env + LFO) -> musical pitch-proportional sweeps
-        const float octaves = envVal * envAmt * 4.0f + lfoMod;
+        // Exponential octave modulation (Env + LFO + MPE Timbre ±2 octaves) -> musical pitch-proportional sweeps
+        const float octaves = envVal * envAmt * 4.0f + lfoMod + v.timbre * 2.0f;
         const float modCutoff = std::clamp(baseCutoff * std::exp2(octaves), 20.0f, maxCutoff);
+        const float voiceQ = std::clamp(q + v.pressure * 3.0f, 0.5f, 12.0f);
         if (params_.filterType == FilterType::Ladder24dB) {
-          const float ladderRes = std::clamp((q - 0.5f) / 11.5f, 0.0f, 1.0f);
+          const float ladderRes = std::clamp((voiceQ - 0.5f) / 11.5f, 0.0f, 1.0f);
           v.ladderFilterL.setParams(modCutoff, ladderRes);
           v.ladderFilterR.setParams(modCutoff, ladderRes);
           sumL += v.ladderFilterL.processSample(rawL);
           sumR += v.ladderFilterR.processSample(rawR);
         } else {
-          v.filterL.setParams(modCutoff, q);
-          v.filterR.setParams(modCutoff, q);
+          v.filterL.setParams(modCutoff, voiceQ);
+          v.filterR.setParams(modCutoff, voiceQ);
           sumL += v.filterL.processSample(rawL);
           sumR += v.filterR.processSample(rawR);
         }
@@ -271,6 +306,10 @@ private:
     LadderFilter ladderFilterR;
     AdsrEnvelope env;
     int midiNote = -1;
+    double baseFreqHz = 440.0;
+    float pitchBendSemis = 0.0f;
+    float timbre = 0.0f;
+    float pressure = 0.0f;
     float velocity = 0.0f;
     uint64_t age = 0;
     bool active = false;

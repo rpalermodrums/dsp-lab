@@ -35,6 +35,7 @@ void dsplab_synth_destroy(dsplab_synth_t* synth);
 void dsplab_synth_reset(dsplab_synth_t* synth);
 void dsplab_synth_note_on(dsplab_synth_t* synth, int32_t midi_note, float velocity);
 void dsplab_synth_note_off(dsplab_synth_t* synth, int32_t midi_note);
+void dsplab_synth_set_note_expression(dsplab_synth_t* synth, int32_t midi_note, float pitch_bend_semis, float timbre, float pressure);
 void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, float value);
 void dsplab_synth_process(dsplab_synth_t* synth, float* out_l, float* out_r, size_t num_frames);
 

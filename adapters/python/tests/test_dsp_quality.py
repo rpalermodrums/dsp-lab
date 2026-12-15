@@ -433,6 +433,56 @@ def test_unison_stereo_rendering_both_backends() -> dict[str, float]:
     return spreads
 
 
+def test_mpe_note_expression_both_backends() -> dict[str, float]:
+    """(g) MPE per-note pitch-bend (+2 st) + timbre (+0.5) + pressure (+0.4) on rust and cpp."""
+    sr = 48_000.0
+    frames = 2048
+    diffs: dict[str, float] = {}
+
+    for backend in ("rust", "cpp"):
+        with PolySynthEngine(sample_rate=sr, backend=backend) as base_synth:
+            base_synth.set_param(ParamId.WAVEFORM, 1.0)
+            base_synth.set_param(ParamId.DELAY_MIX, 0.0)
+            base_synth.cutoff_hz = 1200.0
+            base_synth.resonance_q = 1.2
+            base_synth.master_gain = 0.5
+            base_synth.note_on(60, 0.8)
+            base_l, base_r = base_synth.process(frames)
+            base_peak, base_rms = _check_finite_and_stats(base_l, base_r)
+            assert base_rms > 0.01 and base_peak < 4.0
+
+        with PolySynthEngine(sample_rate=sr, backend=backend) as expr_synth:
+            expr_synth.set_param(ParamId.WAVEFORM, 1.0)
+            expr_synth.set_param(ParamId.DELAY_MIX, 0.0)
+            expr_synth.cutoff_hz = 1200.0
+            expr_synth.resonance_q = 1.2
+            expr_synth.master_gain = 0.5
+            expr_synth.note_on(60, 0.8)
+            expr_synth.set_note_expression(
+                60, pitch_bend_semis=2.0, timbre=0.5, pressure=0.4
+            )
+            expr_l, expr_r = expr_synth.process(frames)
+            expr_peak, expr_rms = _check_finite_and_stats(expr_l, expr_r)
+            assert expr_rms > 0.01, (
+                f"MPE expression on {backend} produced silence: rms={expr_rms:.4f}"
+            )
+            assert expr_peak < 4.0, (
+                f"MPE expression on {backend} exceeded peak bound: peak={expr_peak:.4f}"
+            )
+
+        max_diff = max(
+            max(abs(a - b) for a, b in zip(base_l, expr_l)),
+            max(abs(a - b) for a, b in zip(base_r, expr_r)),
+        )
+        assert max_diff > 1e-3, (
+            f"Expected MPE expression (+2 st, timbre=0.5, pressure=0.4) to alter output on "
+            f"{backend}, got max_diff={max_diff:.3e}"
+        )
+        diffs[backend] = max_diff
+
+    return diffs
+
+
 def main() -> None:
     sweep_diff = test_cpp_vs_rust_automated_cutoff_sweep_parity()
     peak, rms = test_render_engine_timed_chord_and_bounds()
@@ -440,6 +490,7 @@ def main() -> None:
     chain_peak, chain_rms = test_processor_chain_and_properties()
     wav_frames, wav_bytes = test_streaming_wav_writer()
     unison_spreads = test_unison_stereo_rendering_both_backends()
+    mpe_diffs = test_mpe_note_expression_both_backends()
 
     print("[PASS] Python DSP quality & cross-backend regression suite passed.")
     print(f"       (a) Automated cutoff/drive/Q sweep C++ vs Rust max diff = {sweep_diff:.2e}")
@@ -453,6 +504,10 @@ def main() -> None:
     print(
         f"       (f) 5-voice stereo unison verified (max|L-R|: rust={unison_spreads['rust']:.3f}, "
         f"cpp={unison_spreads['cpp']:.3f})"
+    )
+    print(
+        f"       (g) MPE per-note expression verified (max_diff: rust={mpe_diffs['rust']:.3f}, "
+        f"cpp={mpe_diffs['cpp']:.3f})"
     )
 
 

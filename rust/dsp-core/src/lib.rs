@@ -1,5 +1,7 @@
 pub mod adsr;
 pub mod delay;
+pub mod graph;
+pub mod karplus_strong;
 pub mod ladder_filter;
 pub mod lfo;
 pub mod mod_matrix;
@@ -13,9 +15,12 @@ pub mod stft;
 pub mod svf;
 pub mod triple_buffer;
 pub mod unison_osc;
+pub mod wdf_clipper;
 
 pub use adsr::AdsrEnvelope;
 pub use delay::FractionalDelayLine;
+pub use graph::{DspNode, FxChain, Series};
+pub use karplus_strong::KarplusStrongString;
 pub use ladder_filter::LadderFilter;
 pub use lfo::SineLfo;
 pub use mod_matrix::{FixedModMatrix, ModDest, ModRoute, ModSource};
@@ -29,3 +34,4 @@ pub use stft::{SpectralMode, StftProcessor};
 pub use svf::{SvfMode, TptSvf};
 pub use triple_buffer::TripleBuffer;
 pub use unison_osc::UnisonOscillator;
+pub use wdf_clipper::WdfDiodeClipper;

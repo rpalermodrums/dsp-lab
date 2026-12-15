@@ -10,6 +10,12 @@ export interface WasmPolySynthInstance {
   reset(): void;
   note_on(midiNote: number, velocity: number): void;
   note_off(midiNote: number): void;
+  set_note_expression?(
+    midiNote: number,
+    pitchBendSemis: number,
+    timbre: number,
+    pressure: number,
+  ): void;
   set_waveform(wf: number): void;
   set_filter_type?(filterType: number): void;
   set_unison?(voices: number, detuneCents: number): void;
@@ -57,6 +63,15 @@ export class DspLabWasmSynth {
 
   noteOff(midiNote: number): void {
     this.synth.note_off(midiNote);
+  }
+
+  setNoteExpression(
+    midiNote: number,
+    pitchBendSemis: number,
+    timbre: number,
+    pressure: number,
+  ): void {
+    this.synth.set_note_expression?.(midiNote, pitchBendSemis, timbre, pressure);
   }
 
   setWaveform(wf: WaveformName): void {

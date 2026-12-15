@@ -88,6 +88,43 @@
     .scope-badge.analyser { border-color: var(--amber); color: var(--amber); background: rgba(245, 158, 11, 0.12); }
     .midi-status { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
     .midi-status.connected { color: var(--amber); }
+    .xy-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .xy-header {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+      font-size: 11px; color: var(--muted);
+    }
+    .xy-readout { font-family: ui-monospace, monospace; color: var(--cyan); font-size: 11px; }
+    .xy-pad {
+      position: relative; height: 108px; border-radius: 8px; cursor: crosshair;
+      background:
+        radial-gradient(circle at 50% 50%, rgba(56, 189, 248, 0.08), transparent 70%),
+        var(--bg);
+      border: 1px solid var(--border);
+      touch-action: none; user-select: none; overflow: hidden;
+    }
+    .xy-pad.active { border-color: var(--cyan); }
+    .xy-axis-x {
+      position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+      background: rgba(148, 163, 184, 0.22); pointer-events: none;
+    }
+    .xy-axis-y {
+      position: absolute; top: 0; bottom: 0; left: 50%; width: 1px;
+      background: rgba(148, 163, 184, 0.22); pointer-events: none;
+    }
+    .xy-label {
+      position: absolute; font-family: ui-monospace, monospace; font-size: 10px;
+      color: var(--muted); opacity: 0.75; pointer-events: none;
+    }
+    .xy-label.top { top: 5px; left: 50%; transform: translateX(-50%); }
+    .xy-label.bottom { bottom: 5px; left: 50%; transform: translateX(-50%); }
+    .xy-label.left { left: 8px; top: 50%; transform: translateY(-50%); }
+    .xy-label.right { right: 8px; top: 50%; transform: translateY(-50%); }
+    .xy-puck {
+      position: absolute; left: 50%; top: 50%; width: 18px; height: 18px;
+      transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none;
+      background: var(--teal); border: 2px solid #042f2e;
+      box-shadow: 0 0 12px rgba(45, 212, 191, 0.65);
+    }
   </style>
 </head>
 <body>
@@ -116,7 +153,7 @@
       </div>
       <div class="toolbar-group">
         <button id="btn-midi" class="btn secondary">🎹 Connect MIDI</button>
-        <span id="midi-status" class="midi-status">MIDI: Off (CC74 Cutoff · CC71 Q)</span>
+        <span id="midi-status" class="midi-status">MIDI: Off (CC74 Cutoff · CC71 Q · Pitch Bend · Aftertouch)</span>
       </div>
     </div>
 
@@ -224,6 +261,21 @@
           <button class="btn secondary" data-chord="45,52,55,59,64">Amin9</button>
           <button class="btn secondary" data-chord="41,48,52,57">Fmaj7</button>
           <button class="btn secondary" id="btn-panic">All Notes Off</button>
+        </div>
+      </div>
+      <div class="xy-wrap">
+        <div class="xy-header">
+          <span>MPE X/Y Expressive Pad — Drag while holding notes (X: Pitch Bend ±2 st · Y: Timbre Slide)</span>
+          <span id="xy-readout" class="xy-readout">Pitch: +0.00 st · Timbre: +0.00 · Pressure: 0%</span>
+        </div>
+        <div id="xy-pad" class="xy-pad" role="slider" aria-label="MPE X/Y Expressive Pad">
+          <div class="xy-axis-x"></div>
+          <div class="xy-axis-y"></div>
+          <span class="xy-label top">Timbre +1.0</span>
+          <span class="xy-label bottom">Timbre -1.0</span>
+          <span class="xy-label left">-2 st</span>
+          <span class="xy-label right">+2 st</span>
+          <div id="xy-puck" class="xy-puck"></div>
         </div>
       </div>
       <div id="keyboard" class="kbd-row"></div>
@@ -604,9 +656,111 @@
 
     window.addEventListener("hashchange", restorePatchFromHash);
 
-    // --- WebMIDI Hardware Controller Support ---
+    // --- MPE Expressive State, X/Y Pad & WebMIDI Hardware Controller Support ---
     const midiStatusEl = document.getElementById("midi-status");
+    const xyPadEl = document.getElementById("xy-pad");
+    const xyPuckEl = document.getElementById("xy-puck");
+    const xyReadoutEl = document.getElementById("xy-readout");
     const noteToKeyEl = new Map();
+    const activeNotes = new Set();
+    const polyPressure = new Map();
+    const mpeState = { pitchBendSemis: 0, timbre: 0, pressure: 0 };
+
+    function fmtSigned(v) {
+      return (v >= 0 ? "+" : "") + v.toFixed(2);
+    }
+
+    function updateXyPadVisuals(displayPressure = mpeState.pressure) {
+      const xPct = ((mpeState.pitchBendSemis / 2.0) * 0.5 + 0.5) * 100;
+      const yPct = (0.5 - mpeState.timbre * 0.5) * 100;
+      if (xyPuckEl) {
+        xyPuckEl.style.left = `${Math.max(0, Math.min(100, xPct))}%`;
+        xyPuckEl.style.top = `${Math.max(0, Math.min(100, yPct))}%`;
+      }
+      if (xyReadoutEl) {
+        xyReadoutEl.textContent =
+          `Pitch: ${fmtSigned(mpeState.pitchBendSemis)} st · Timbre: ${fmtSigned(mpeState.timbre)} · Pressure: ${Math.round(displayPressure * 100)}%`;
+      }
+    }
+
+    function sendNoteExpression(note) {
+      const pressure = polyPressure.has(note) ? polyPressure.get(note) : mpeState.pressure;
+      post({
+        type: "noteExpression",
+        note,
+        pitchBendSemis: mpeState.pitchBendSemis,
+        timbre: mpeState.timbre,
+        pressure,
+      });
+    }
+
+    function broadcastNoteExpression() {
+      for (const note of activeNotes) {
+        sendNoteExpression(note);
+      }
+    }
+
+    function triggerNoteOn(note, velocity) {
+      activeNotes.add(note);
+      post({ type: "noteOn", note, velocity });
+      if (
+        mpeState.pitchBendSemis !== 0 ||
+        mpeState.timbre !== 0 ||
+        mpeState.pressure !== 0 ||
+        polyPressure.has(note)
+      ) {
+        sendNoteExpression(note);
+      }
+      const keyEl = noteToKeyEl.get(note);
+      if (keyEl) keyEl.classList.add("active");
+    }
+
+    function triggerNoteOff(note) {
+      activeNotes.delete(note);
+      polyPressure.delete(note);
+      post({ type: "noteOff", note });
+      const keyEl = noteToKeyEl.get(note);
+      if (keyEl) keyEl.classList.remove("active");
+    }
+
+    // Interactive X/Y Expressive Pad (X: Pitch Bend ±2 st, Y: Timbre Slide -1..+1)
+    let xyDragging = false;
+    function updateXyFromPointer(ev) {
+      const rect = xyPadEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      mpeState.pitchBendSemis = (nx * 2 - 1) * 2.0;
+      mpeState.timbre = 1 - ny * 2;
+      updateXyPadVisuals();
+      broadcastNoteExpression();
+    }
+
+    xyPadEl.addEventListener("pointerdown", (ev) => {
+      xyDragging = true;
+      xyPadEl.classList.add("active");
+      xyPadEl.setPointerCapture(ev.pointerId);
+      updateXyFromPointer(ev);
+    });
+    xyPadEl.addEventListener("pointermove", (ev) => {
+      if (!xyDragging) return;
+      updateXyFromPointer(ev);
+    });
+    const endXyDrag = (ev) => {
+      if (!xyDragging) return;
+      xyDragging = false;
+      xyPadEl.classList.remove("active");
+      if (xyPadEl.hasPointerCapture(ev.pointerId)) {
+        xyPadEl.releasePointerCapture(ev.pointerId);
+      }
+      mpeState.pitchBendSemis = 0;
+      mpeState.timbre = 0;
+      updateXyPadVisuals();
+      broadcastNoteExpression();
+    };
+    xyPadEl.addEventListener("pointerup", endXyDrag);
+    xyPadEl.addEventListener("pointercancel", endXyDrag);
+    updateXyPadVisuals();
 
     function handleMidiMessage(ev) {
       const [status, data1, data2 = 0] = ev.data;
@@ -614,14 +768,27 @@
       if (cmd === 0x90 && data2 > 0) {
         const vel = Math.max(0.01, data2 / 127);
         startAudio().then(() => {
-          post({ type: "noteOn", note: data1, velocity: vel });
+          triggerNoteOn(data1, vel);
         });
-        const keyEl = noteToKeyEl.get(data1);
-        if (keyEl) keyEl.classList.add("active");
       } else if (cmd === 0x80 || (cmd === 0x90 && data2 === 0)) {
-        post({ type: "noteOff", note: data1 });
-        const keyEl = noteToKeyEl.get(data1);
-        if (keyEl) keyEl.classList.remove("active");
+        triggerNoteOff(data1);
+      } else if (cmd === 0xe0) {
+        // MIDI Pitch Bend (14-bit, centered at 8192) -> ±2 semitones
+        const raw14 = ((data2 & 0x7f) << 7) | (data1 & 0x7f);
+        mpeState.pitchBendSemis = Math.max(-2.0, Math.min(2.0, ((raw14 - 8192) / 8192) * 2.0));
+        updateXyPadVisuals();
+        broadcastNoteExpression();
+      } else if (cmd === 0xd0) {
+        // Channel Aftertouch (Pressure 0..1)
+        mpeState.pressure = Math.max(0, Math.min(1, data1 / 127));
+        updateXyPadVisuals();
+        broadcastNoteExpression();
+      } else if (cmd === 0xa0) {
+        // Polyphonic Key Pressure / Poly Aftertouch (per-note 0..1)
+        const pressure = Math.max(0, Math.min(1, data2 / 127));
+        polyPressure.set(data1, pressure);
+        updateXyPadVisuals(pressure);
+        sendNoteExpression(data1);
       } else if (cmd === 0xb0) {
         // CC 74 -> Filter Cutoff (exponential 40..14000 Hz)
         if (data1 === 74) {
@@ -681,12 +848,11 @@
       el.innerHTML = `<span>${name}</span><span style="opacity:.6;font-size:10px">${k.toUpperCase()}</span>`;
       el.addEventListener("pointerdown", async () => {
         await startAudio();
-        el.classList.add("active");
-        post({ type: "noteOn", note: n, velocity: 0.8 });
+        triggerNoteOn(n, 0.8);
       });
       const up = () => {
-        el.classList.remove("active");
-        post({ type: "noteOff", note: n });
+        if (!activeNotes.has(n)) return;
+        triggerNoteOff(n);
       };
       el.addEventListener("pointerup", up);
       el.addEventListener("pointerleave", up);
@@ -702,31 +868,41 @@
       if (!entry || heldKeys.has(entry.n)) return;
       await startAudio();
       heldKeys.add(entry.n);
-      entry.el.classList.add("active");
-      post({ type: "noteOn", note: entry.n, velocity: 0.8 });
+      triggerNoteOn(entry.n, 0.8);
     });
     window.addEventListener("keyup", (e) => {
       const entry = keyEls.get(e.key.toLowerCase());
       if (!entry) return;
       heldKeys.delete(entry.n);
-      entry.el.classList.remove("active");
-      post({ type: "noteOff", note: entry.n });
+      triggerNoteOff(entry.n);
     });
 
     document.querySelectorAll("[data-chord]").forEach(btn => {
       btn.addEventListener("pointerdown", async () => {
         await startAudio();
         const chord = btn.dataset.chord.split(",").map(Number);
-        chord.forEach(n => post({ type: "noteOn", note: n, velocity: 0.72 }));
+        chord.forEach(n => triggerNoteOn(n, 0.72));
       });
       const release = () => {
         const chord = btn.dataset.chord.split(",").map(Number);
-        chord.forEach(n => post({ type: "noteOff", note: n }));
+        chord.forEach(n => {
+          if (activeNotes.has(n)) triggerNoteOff(n);
+        });
       };
       btn.addEventListener("pointerup", release);
       btn.addEventListener("pointerleave", release);
     });
-    document.getElementById("btn-panic").addEventListener("click", () => post({ type: "reset" }));
+    document.getElementById("btn-panic").addEventListener("click", () => {
+      activeNotes.clear();
+      heldKeys.clear();
+      polyPressure.clear();
+      mpeState.pitchBendSemis = 0;
+      mpeState.timbre = 0;
+      mpeState.pressure = 0;
+      noteToKeyEl.forEach(el => el.classList.remove("active"));
+      updateXyPadVisuals();
+      post({ type: "reset" });
+    });
 
     // Restore patch from URL hash on initial page load if present
     restorePatchFromHash();

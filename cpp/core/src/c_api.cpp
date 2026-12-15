@@ -31,6 +31,13 @@ void dsplab_synth_note_off(dsplab_synth_t* synth, int32_t midi_note) {
   if (synth) synth->impl.noteOff(static_cast<int>(midi_note));
 }
 
+void dsplab_synth_set_note_expression(dsplab_synth_t* synth, int32_t midi_note,
+                                      float pitch_bend_semis, float timbre, float pressure) {
+  if (synth) {
+    synth->impl.setNoteExpression(static_cast<int>(midi_note), pitch_bend_semis, timbre, pressure);
+  }
+}
+
 void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, float value) {
   if (!synth) return;
   dsplab::SynthParams p = synth->impl.params();

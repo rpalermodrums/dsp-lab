@@ -167,6 +167,19 @@ class PolySynthEngine:
         ]
         self._lib.dsplab_synth_process.restype = None
 
+        self._set_note_expression_fn = getattr(
+            self._lib, "dsplab_synth_set_note_expression", None
+        )
+        if self._set_note_expression_fn is not None:
+            self._set_note_expression_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+            ]
+            self._set_note_expression_fn.restype = None
+
     def reset(self) -> None:
         self._lib.dsplab_synth_reset(self._handle)
 
@@ -175,6 +188,22 @@ class PolySynthEngine:
 
     def note_off(self, midi_note: int) -> None:
         self._lib.dsplab_synth_note_off(self._handle, int(midi_note))
+
+    def set_note_expression(
+        self,
+        midi_note: int,
+        pitch_bend_semis: float = 0.0,
+        timbre: float = 0.0,
+        pressure: float = 0.0,
+    ) -> None:
+        if self._set_note_expression_fn is not None:
+            self._set_note_expression_fn(
+                self._handle,
+                int(midi_note),
+                float(pitch_bend_semis),
+                float(timbre),
+                float(pressure),
+            )
 
     def set_param(self, param: ParamId, value: float) -> None:
         param_id = ParamId(param)

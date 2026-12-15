@@ -83,7 +83,11 @@ struct Voice {
     ladder_r: LadderFilter,
     env: AdsrEnvelope,
     midi_note: i32,
+    base_freq: f64,
     velocity: f32,
+    pitch_bend_semis: f32,
+    timbre: f32,
+    pressure: f32,
     age: u64,
     active: bool,
 }
@@ -150,6 +154,10 @@ impl PolySynth {
             v.env.prepare(self.sample_rate);
             v.active = false;
             v.midi_note = -1;
+            v.base_freq = 0.0;
+            v.pitch_bend_semis = 0.0;
+            v.timbre = 0.0;
+            v.pressure = 0.0;
             v.age = 0;
         }
         self.lfo.prepare(self.sample_rate);
@@ -179,6 +187,10 @@ impl PolySynth {
             v.env.reset();
             v.active = false;
             v.midi_note = -1;
+            v.base_freq = 0.0;
+            v.pitch_bend_semis = 0.0;
+            v.timbre = 0.0;
+            v.pressure = 0.0;
             v.age = 0;
         }
         self.lfo.reset();
@@ -266,7 +278,11 @@ impl PolySynth {
         let freq = 440.0 * 2.0_f64.powf((midi_note as f64 - 69.0) / 12.0);
         let v = &mut self.voices[chosen_idx];
         v.midi_note = midi_note;
+        v.base_freq = freq;
         v.velocity = velocity.clamp(0.0, 1.0);
+        v.pitch_bend_semis = 0.0;
+        v.timbre = 0.0;
+        v.pressure = 0.0;
         v.age = self.note_counter;
         v.active = true;
         v.osc.set_waveform(self.params.waveform);
@@ -291,6 +307,29 @@ impl PolySynth {
             if v.active && v.midi_note == midi_note {
                 v.env.note_off();
                 v.active = false;
+            }
+        }
+    }
+
+    /// Per-note MPE expression: pitch bend in semitones, timbre (`-1..1` -> ±2 octaves
+    /// cutoff offset), and pressure (`0..1` -> resonance/gain boost).
+    pub fn set_note_expression(
+        &mut self,
+        midi_note: i32,
+        pitch_bend_semis: f32,
+        timbre: f32,
+        pressure: f32,
+    ) {
+        let bend = pitch_bend_semis.clamp(-48.0, 48.0);
+        let tim = timbre.clamp(-1.0, 1.0);
+        let pres = pressure.clamp(0.0, 1.0);
+        for v in &mut self.voices {
+            if v.env.is_active() && v.midi_note == midi_note {
+                v.pitch_bend_semis = bend;
+                v.timbre = tim;
+                v.pressure = pres;
+                let bent_freq = v.base_freq * 2.0_f64.powf(bend as f64 / 12.0);
+                v.osc.set_frequency(bent_freq);
             }
         }
     }
@@ -331,16 +370,18 @@ impl PolySynth {
                     }
                     let env_val = v.env.next();
                     let (osc_l, _) = v.osc.next_stereo();
-                    let raw = osc_l * v.velocity * env_val;
-                    let octaves = env_val * env_amt * 4.0 + lfo_mod;
+                    let pressure_gain = 1.0 + v.pressure * 0.5;
+                    let raw = osc_l * v.velocity * env_val * pressure_gain;
+                    let octaves = env_val * env_amt * 4.0 + lfo_mod + v.timbre * 2.0;
                     let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
+                    let voice_q = (q + v.pressure * 3.0).clamp(0.5, 12.0);
                     match self.params.filter_type {
                         FilterType::SvfLowpass => {
-                            v.filter_l.set_params(mod_cutoff, q);
+                            v.filter_l.set_params(mod_cutoff, voice_q);
                             sum += v.filter_l.process_sample(raw);
                         }
                         FilterType::Ladder24dB => {
-                            let norm_res = ((q - 0.5) / 11.5).clamp(0.0, 1.0);
+                            let norm_res = ((voice_q - 0.5) / 11.5).clamp(0.0, 1.0);
                             v.ladder_l.set_params(mod_cutoff, norm_res);
                             sum += v.ladder_l.process_sample(raw);
                         }
@@ -357,20 +398,22 @@ impl PolySynth {
                     }
                     let env_val = v.env.next();
                     let (osc_l, osc_r) = v.osc.next_stereo();
-                    let scale = v.velocity * env_val;
+                    let pressure_gain = 1.0 + v.pressure * 0.5;
+                    let scale = v.velocity * env_val * pressure_gain;
                     let raw_l = osc_l * scale;
                     let raw_r = osc_r * scale;
-                    let octaves = env_val * env_amt * 4.0 + lfo_mod;
+                    let octaves = env_val * env_amt * 4.0 + lfo_mod + v.timbre * 2.0;
                     let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
+                    let voice_q = (q + v.pressure * 3.0).clamp(0.5, 12.0);
                     match self.params.filter_type {
                         FilterType::SvfLowpass => {
-                            v.filter_l.set_params(mod_cutoff, q);
-                            v.filter_r.set_params(mod_cutoff, q);
+                            v.filter_l.set_params(mod_cutoff, voice_q);
+                            v.filter_r.set_params(mod_cutoff, voice_q);
                             sum_l += v.filter_l.process_sample(raw_l);
                             sum_r += v.filter_r.process_sample(raw_r);
                         }
                         FilterType::Ladder24dB => {
-                            let norm_res = ((q - 0.5) / 11.5).clamp(0.0, 1.0);
+                            let norm_res = ((voice_q - 0.5) / 11.5).clamp(0.0, 1.0);
                             v.ladder_l.set_params(mod_cutoff, norm_res);
                             v.ladder_r.set_params(mod_cutoff, norm_res);
                             sum_l += v.ladder_l.process_sample(raw_l);
@@ -577,6 +620,46 @@ mod tests {
         assert!(
             stereo_diff > 0.01,
             "expected true stereo width with 5-voice unison and delay_mix=0, stereo_diff={stereo_diff}"
+        );
+    }
+
+    #[test]
+    fn mpe_note_expression_modulates_targeted_voice_cleanly() {
+        let mut base = PolySynth::new();
+        let mut expr = PolySynth::new();
+        base.prepare(48_000.0, 512);
+        expr.prepare(48_000.0, 512);
+
+        base.note_on(60, 0.8);
+        expr.note_on(60, 0.8);
+        // Zero expression must preserve bit-exact baseline output
+        expr.set_note_expression(60, 0.0, 0.0, 0.0);
+
+        let mut bl = vec![0.0_f32; 512];
+        let mut br = vec![0.0_f32; 512];
+        let mut el = vec![0.0_f32; 512];
+        let mut er = vec![0.0_f32; 512];
+        base.process(&mut bl, &mut br);
+        expr.process(&mut el, &mut er);
+        for i in 0..512 {
+            assert_eq!(bl[i].to_bits(), el[i].to_bits());
+            assert_eq!(br[i].to_bits(), er[i].to_bits());
+        }
+
+        // Non-zero MPE expression (+2 semitones pitch bend, +0.5 timbre, +0.4 pressure)
+        expr.set_note_expression(60, 2.0, 0.5, 0.4);
+        base.process(&mut bl, &mut br);
+        expr.process(&mut el, &mut er);
+
+        let mut diff_energy = 0.0_f64;
+        for i in 0..512 {
+            assert!(el[i].is_finite() && er[i].is_finite());
+            let d = (el[i] - bl[i]) as f64;
+            diff_energy += d * d;
+        }
+        assert!(
+            diff_energy > 0.01,
+            "expected MPE expression to alter output cleanly, diff_energy={diff_energy}"
         );
     }
 }

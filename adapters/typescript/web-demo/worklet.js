@@ -78,6 +78,14 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
       switch (m.type) {
         case "noteOn": this.synth.note_on(m.note, m.velocity ?? 0.8); break;
         case "noteOff": this.synth.note_off(m.note); break;
+        case "noteExpression":
+          this.synth.set_note_expression?.(
+            m.note,
+            m.pitchBendSemis ?? 0,
+            m.timbre ?? 0,
+            m.pressure ?? 0,
+          );
+          break;
         case "reset": this.synth.reset(); break;
         case "waveform": this.synth.set_waveform(m.value); break;
         case "unison": this.synth.set_unison?.(m.voices, m.detuneCents); break;

@@ -5,10 +5,12 @@
 #include <vector>
 
 #include "dsplab/c_api.h"
+#include "dsplab/karplus_strong.hpp"
 #include "dsplab/ladder_filter.hpp"
 #include "dsplab/mod_matrix.hpp"
 #include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
+#include "dsplab/oversampler.hpp"
 #include "dsplab/poly_synth.hpp"
 #include "dsplab/saturator.hpp"
 #include "dsplab/simd.hpp"
@@ -16,6 +18,7 @@
 #include "dsplab/stft.hpp"
 #include "dsplab/svf.hpp"
 #include "dsplab/unison_osc.hpp"
+#include "dsplab/wdf_clipper.hpp"
 
 namespace {
 
@@ -518,6 +521,216 @@ void testUnisonOscillator() {
   dsplab_synth_destroy(synth);
 }
 
+void testOversampler4x() {
+  constexpr double kSr = 48000.0;
+  dsplab::Oversampler<4> os4;
+  os4.prepare(kSr);
+  check(os4.oversampledRate() == kSr * 4.0, "Oversampler<4> oversampledRate mismatch");
+
+  // 1. Identity callable preserves DC (~1.0)
+  float dcOut = 0.0f;
+  for (int i = 0; i < 512; ++i) {
+    dcOut = os4.processSample(1.0f, [](float s) noexcept DSPLAB_NONBLOCKING { return s; });
+    check(std::isfinite(dcOut), "Oversampler<4> identity produced non-finite sample");
+  }
+  check(std::fabs(dcOut - 1.0f) < 1e-3f,
+        "Oversampler<4> DC gain should be ~1.0, got " + std::to_string(dcOut));
+
+  // 2. Nonlinear waveshaper stays finite and bounded
+  os4.reset();
+  double energy = 0.0;
+  for (int i = 0; i < 1024; ++i) {
+    const float x = std::sin(2.0f * 3.14159265f * 1000.0f * static_cast<float>(i) / static_cast<float>(kSr)) * 3.0f;
+    const float y = os4.processSample(x, [](float s) noexcept DSPLAB_NONBLOCKING {
+      return std::tanh(s * 2.5f);
+    });
+    check(std::isfinite(y) && std::fabs(y) <= 1.25f, "Oversampler<4> nonlinear output out of bounds");
+    energy += static_cast<double>(y) * static_cast<double>(y);
+  }
+  check(energy > 50.0, "Oversampler<4> nonlinear output energy too low");
+}
+
+void testWdfDiodeClipper() {
+  constexpr double kSr = 48000.0;
+  dsplab::WdfDiodeClipper clipper;
+  clipper.prepare(kSr);
+  clipper.setCutoff(4000.0f);
+  clipper.setDrive(1.0f);
+
+  // 1. Small-signal DC passes nearly linearly (diode off)
+  float smallDc = 0.0f;
+  for (int i = 0; i < 1024; ++i) {
+    smallDc = clipper.processSample(0.05f);
+    check(std::isfinite(smallDc), "WdfDiodeClipper small-signal DC non-finite");
+  }
+  check(std::fabs(smallDc - 0.05f) < 2e-3f,
+        "WdfDiodeClipper small-signal DC gain mismatch: got " + std::to_string(smallDc));
+
+  // 2. High drive clips symmetrically and stays bounded even on extreme input
+  clipper.reset();
+  clipper.setDrive(12.0f);
+  float posClip = 0.0f;
+  for (int i = 0; i < 1024; ++i) {
+    posClip = clipper.processSample(1.0f);
+    check(std::isfinite(posClip), "WdfDiodeClipper positive clip non-finite");
+  }
+  clipper.reset();
+  float negClip = 0.0f;
+  for (int i = 0; i < 1024; ++i) {
+    negClip = clipper.processSample(-1.0f);
+    check(std::isfinite(negClip), "WdfDiodeClipper negative clip non-finite");
+  }
+  check(posClip > 0.3f && posClip < 1.2f,
+        "WdfDiodeClipper should clip positive drive to diode knee (~0.5-0.9V), got " + std::to_string(posClip));
+  check(std::fabs(posClip + negClip) < 1e-5f,
+        "WdfDiodeClipper antiparallel diodes should be odd-symmetric");
+
+  // 3. Cutoff attenuates high-frequency sine
+  auto measureHfRms = [&](float cutoffHz) {
+    clipper.reset();
+    clipper.setDrive(1.0f);
+    clipper.setCutoff(cutoffHz);
+    double sumSq = 0.0;
+    for (int i = 0; i < 1024; ++i) {
+      const float x = 0.1f * std::sin(2.0f * 3.14159265f * 8000.0f * static_cast<float>(i) / static_cast<float>(kSr));
+      const float y = clipper.processSample(x);
+      check(std::isfinite(y), "WdfDiodeClipper HF sine non-finite");
+      if (i >= 256) sumSq += static_cast<double>(y) * static_cast<double>(y);
+    }
+    return std::sqrt(sumSq / 768.0);
+  };
+  const double rmsLowCut = measureHfRms(1000.0f);
+  const double rmsHighCut = measureHfRms(16000.0f);
+  check(rmsLowCut < rmsHighCut * 0.5,
+        "WdfDiodeClipper lower cutoff should attenuate 8 kHz tone");
+}
+
+void testKarplusStrongString() {
+  constexpr double kSr = 48000.0;
+  dsplab::KarplusStrongString ks;
+  ks.prepare(kSr, 40.0f);
+  ks.setDecay(0.992f);
+  ks.setDamping(0.5f);
+  ks.pluck(220.0f, 0.9f);
+
+  constexpr int kTotal = 24000;
+  double earlyEnergy = 0.0;
+  double lateEnergy = 0.0;
+  float peak = 0.0f;
+  std::vector<float> firstRun(512);
+
+  for (int i = 0; i < kTotal; ++i) {
+    const float y = ks.processSample();
+    check(std::isfinite(y), "KarplusStrongString produced NaN/Inf");
+    peak = std::max(peak, std::fabs(y));
+    if (i < 512) firstRun[static_cast<size_t>(i)] = y;
+    if (i < 2048) {
+      earlyEnergy += static_cast<double>(y) * static_cast<double>(y);
+    } else if (i >= kTotal - 2048) {
+      lateEnergy += static_cast<double>(y) * static_cast<double>(y);
+    }
+  }
+
+  check(peak > 0.1f && peak <= 1.5f,
+        "KarplusStrongString peak out of expected bounds: " + std::to_string(peak));
+  check(earlyEnergy > 10.0,
+        "KarplusStrongString plucked energy too low: " + std::to_string(earlyEnergy));
+  check(lateEnergy < earlyEnergy * 0.25,
+        "KarplusStrongString should decay over time");
+
+  // Determinism check after reset() + pluck()
+  ks.reset();
+  ks.pluck(220.0f, 0.9f);
+  float maxDiff = 0.0f;
+  for (int i = 0; i < 512; ++i) {
+    maxDiff = std::max(maxDiff, std::fabs(ks.processSample() - firstRun[static_cast<size_t>(i)]));
+  }
+  check(maxDiff == 0.0f, "KarplusStrongString pluck should be deterministic across reset");
+}
+
+void testMpeNoteExpression() {
+  constexpr double kSr = 48000.0;
+  constexpr size_t kFrames = 2048;
+
+  auto renderNote = [&](bool callExpr, float bend, float timbre, float pressure, float baseCutoff = 1200.0f) {
+    dsplab::PolySynth synth;
+    synth.prepare(kSr, 256);
+    dsplab::SynthParams p = synth.params();
+    p.cutoffHz = baseCutoff;
+    p.filterEnvAmount = 0.0f;
+    p.lfoDepth = 0.0f;
+    p.delayMix = 0.0f;
+    synth.setParams(p);
+    synth.noteOn(60, 0.8f);
+    if (callExpr) {
+      synth.setNoteExpression(60, bend, timbre, pressure);
+    }
+    std::vector<float> outL(kFrames), outR(kFrames);
+    synth.process(outL.data(), outR.data(), kFrames);
+    return outL;
+  };
+
+  // 1. All-zero expression preserves exact bit-for-bit parity
+  const auto base = renderNote(false, 0.0f, 0.0f, 0.0f);
+  const auto zeroExpr = renderNote(true, 0.0f, 0.0f, 0.0f);
+  float zeroDiff = 0.0f;
+  for (size_t i = 0; i < kFrames; ++i) {
+    zeroDiff = std::max(zeroDiff, std::fabs(base[i] - zeroExpr[i]));
+  }
+  check(zeroDiff == 0.0f, "MPE zero expression should preserve exact parity, maxDiff=" + std::to_string(zeroDiff));
+
+  // 2. Pitch bend changes waveform cleanly
+  const auto bent = renderNote(true, 7.0f, 0.0f, 0.0f);
+  double bendDiffSq = 0.0;
+  for (size_t i = 0; i < kFrames; ++i) {
+    check(std::isfinite(bent[i]) && std::fabs(bent[i]) < 4.0f, "MPE pitch bend output invalid");
+    const double d = static_cast<double>(bent[i]) - static_cast<double>(base[i]);
+    bendDiffSq += d * d;
+  }
+  check(bendDiffSq > 1.0, "MPE pitch bend failed to alter synth output");
+
+  // 3. Timbre (+0.9 vs -0.9) shifts cutoff and measurably increases brightness (HF diff energy)
+  const auto dark = renderNote(true, 0.0f, -0.9f, 0.0f, 600.0f);
+  const auto bright = renderNote(true, 0.0f, 0.9f, 0.0f, 600.0f);
+  double darkHfEnergy = 0.0;
+  double brightHfEnergy = 0.0;
+  for (size_t i = 1; i < kFrames; ++i) {
+    check(std::isfinite(dark[i]) && std::isfinite(bright[i]), "MPE timbre output non-finite");
+    const double dd = static_cast<double>(dark[i]) - static_cast<double>(dark[i - 1]);
+    const double db = static_cast<double>(bright[i]) - static_cast<double>(bright[i - 1]);
+    darkHfEnergy += dd * dd;
+    brightHfEnergy += db * db;
+  }
+  check(brightHfEnergy > darkHfEnergy * 2.0,
+        "MPE positive timbre should produce brighter output than negative timbre");
+
+  // 4. Pressure boosts output level cleanly
+  const auto pressed = renderNote(true, 0.0f, 0.0f, 0.8f);
+  double baseEnergy = 0.0;
+  double pressedEnergy = 0.0;
+  for (size_t i = 0; i < kFrames; ++i) {
+    check(std::isfinite(pressed[i]) && std::fabs(pressed[i]) < 4.0f, "MPE pressure output invalid");
+    baseEnergy += static_cast<double>(base[i]) * static_cast<double>(base[i]);
+    pressedEnergy += static_cast<double>(pressed[i]) * static_cast<double>(pressed[i]);
+  }
+  check(pressedEnergy > baseEnergy * 1.1, "MPE pressure should boost output energy");
+
+  // 5. C ABI dsplab_synth_set_note_expression smoke test
+  dsplab_synth_t* s = dsplab_synth_create(kSr, 256);
+  dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_MIX, 0.0f);
+  dsplab_synth_note_on(s, 60, 0.8f);
+  dsplab_synth_set_note_expression(s, 60, 5.0f, 0.6f, 0.5f);
+  std::vector<float> cL(512), cR(512);
+  dsplab_synth_process(s, cL.data(), cR.data(), 512);
+  double cEnergy = 0.0;
+  for (size_t i = 0; i < 512; ++i) {
+    check(std::isfinite(cL[i]) && std::isfinite(cR[i]), "C ABI MPE output non-finite");
+    cEnergy += static_cast<double>(cL[i]) * static_cast<double>(cL[i]);
+  }
+  check(cEnergy > 1e-4, "C ABI MPE synth produced silence");
+  dsplab_synth_destroy(s);
+}
+
 } // namespace
 
 int main() {
@@ -535,6 +748,10 @@ int main() {
   testReleaseStageVoiceStealing();
   testSimdFloat4();
   testUnisonOscillator();
+  testOversampler4x();
+  testWdfDiodeClipper();
+  testKarplusStrongString();
+  testMpeNoteExpression();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";
