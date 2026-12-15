@@ -14,6 +14,32 @@ if (typeof globalThis.TextDecoder === "undefined") {
 import { initSync, WasmPolySynth, wasm_memory } from "./pkg-web/dsp_wasm.js";
 
 class DspLabWorkletProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      {
+        name: "cutoff",
+        defaultValue: 1800,
+        minValue: 40,
+        maxValue: 14000,
+        automationRate: "k-rate",
+      },
+      {
+        name: "gain",
+        defaultValue: 0.35,
+        minValue: 0,
+        maxValue: 1,
+        automationRate: "k-rate",
+      },
+      {
+        name: "drive",
+        defaultValue: 1.5,
+        minValue: 1,
+        maxValue: 8,
+        automationRate: "k-rate",
+      },
+    ];
+  }
+
   constructor(options) {
     super();
     this.synth = null;
@@ -22,6 +48,10 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
     this.viewL = null;
     this.viewR = null;
     this.maxBlock = 128;
+
+    this.lastParamCutoff = 1800;
+    this.lastParamGain = 0.35;
+    this.lastParamDrive = 1.5;
 
     const opts = options?.processorOptions || {};
     if (opts.wasmBytes) {
@@ -39,6 +69,7 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
         case "noteOff": this.synth.note_off(m.note); break;
         case "reset": this.synth.reset(); break;
         case "waveform": this.synth.set_waveform(m.value); break;
+        case "filterType": this.synth.set_filter_type?.(m.value); break;
         case "cutoff": this.synth.set_cutoff(m.value); break;
         case "resonance": this.synth.set_resonance(m.value); break;
         case "filterEnvAmt": this.synth.set_filter_env_amount(m.value); break;
@@ -64,9 +95,27 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
     }
   }
 
-  process(_inputs, outputs) {
+  process(_inputs, outputs, parameters) {
     const out = outputs[0];
     if (!this.synth || !out || out.length === 0) return true;
+
+    if (parameters) {
+      const cutoff = parameters.cutoff?.[0];
+      if (cutoff !== undefined && cutoff !== this.lastParamCutoff) {
+        this.lastParamCutoff = cutoff;
+        this.synth.set_cutoff(cutoff);
+      }
+      const gain = parameters.gain?.[0];
+      if (gain !== undefined && gain !== this.lastParamGain) {
+        this.lastParamGain = gain;
+        this.synth.set_master_gain(gain);
+      }
+      const drive = parameters.drive?.[0];
+      if (drive !== undefined && drive !== this.lastParamDrive) {
+        this.lastParamDrive = drive;
+        this.synth.set_drive(drive);
+      }
+    }
 
     const frames = out[0].length;
     const n = this.synth.render_block(frames);

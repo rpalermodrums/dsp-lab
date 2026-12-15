@@ -1,0 +1,25 @@
+{
+  "schema": "dsplab.preset/v1",
+  "name": "Glass Freeze",
+  "params": {
+    "waveform": 0,
+    "filter_type": 0,
+    "cutoff_hz": 4800.0,
+    "resonance_q": 2.4,
+    "filter_env_amount": 0.5,
+    "lfo_rate_hz": 0.65,
+    "lfo_depth": 0.18,
+    "drive": 1.1,
+    "attack_sec": 0.02,
+    "decay_sec": 0.45,
+    "sustain_level": 0.5,
+    "release_sec": 0.95,
+    "delay_time_sec": 0.42,
+    "delay_feedback": 0.5,
+    "delay_mix": 0.4,
+    "master_gain": 0.38,
+    "spectral_mode": 2,
+    "spectral_threshold": 0.08,
+    "spectral_mix": 0.72
+  }
+}

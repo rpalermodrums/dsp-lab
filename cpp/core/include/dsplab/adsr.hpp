@@ -42,6 +42,9 @@ public:
   }
 
   [[nodiscard]] bool isActive() const noexcept { return stage_ != Stage::Idle; }
+  [[nodiscard]] bool isReleasing() const noexcept { return stage_ == Stage::Release; }
+  [[nodiscard]] float level() const noexcept { return level_; }
+  [[nodiscard]] Stage stage() const noexcept { return stage_; }
 
   [[nodiscard]] float next() noexcept {
     switch (stage_) {

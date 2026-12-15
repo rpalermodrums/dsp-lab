@@ -32,12 +32,21 @@
     .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
     .btn {
       background: var(--cyan); color: #081018; border: none; border-radius: 8px;
-      padding: 9px 16px; font-weight: 700; font-size: 13px; cursor: pointer;
+      padding: 8px 14px; font-weight: 700; font-size: 12px; cursor: pointer;
     }
     .btn.secondary {
       background: #222836; color: var(--text); border: 1px solid var(--border); font-weight: 600;
     }
     .btn.secondary:hover { border-color: var(--cyan); }
+    .btn.secondary.active-preset { border-color: var(--teal); color: var(--teal); }
+    .toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px;
+    }
+    .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .toolbar-label {
+      font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+    }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
     .card {
       background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
@@ -70,6 +79,8 @@
     .key.active { background: var(--teal); color: #042f2e; }
     .chords { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .status { font-family: ui-monospace, monospace; font-size: 12px; color: var(--teal); }
+    .midi-status { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+    .midi-status.connected { color: var(--amber); }
   </style>
 </head>
 <body>
@@ -77,11 +88,27 @@
     <div class="header">
       <div>
         <div class="title">DSPLAB SYNTH — RUST WASM AUDIOWORKLET</div>
-        <div class="sub">8-Voice PolyBLEP · Cytomic TPT SVF · 2x Oversampled Drive · 512-pt 75%-Overlap STFT Spectral FX</div>
+        <div class="sub">8-Voice PolyBLEP · TPT SVF &amp; ZDF Ladder 24dB · 2x Oversampled Drive · 512-pt STFT Spectral FX</div>
       </div>
-      <div style="display:flex; align-items:center; gap:12px;">
+      <div style="display:flex; align-items:center; flex-wrap:wrap; gap:10px;">
         <span id="status" class="status">Idle — click Start Audio</span>
         <button id="btn-start" class="btn">▶ Start Audio</button>
+      </div>
+    </div>
+
+    <!-- Preset Bar, URL Patch Sharing & WebMIDI -->
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <span class="toolbar-label">Presets</span>
+        <button class="btn secondary" data-preset="warm_pad">Warm Pad</button>
+        <button class="btn secondary" data-preset="acid_lead">Acid Lead</button>
+        <button class="btn secondary" data-preset="glass_freeze">Glass Freeze</button>
+        <button class="btn secondary" data-preset="detuned_brass">Detuned Brass</button>
+        <button id="btn-share" class="btn secondary">🔗 Copy Share URL</button>
+      </div>
+      <div class="toolbar-group">
+        <button id="btn-midi" class="btn secondary">🎹 Connect MIDI</button>
+        <span id="midi-status" class="midi-status">MIDI: Off (CC74 Cutoff · CC71 Q)</span>
       </div>
     </div>
 
@@ -118,7 +145,14 @@
       </div>
 
       <div class="card">
-        <h2>2. TPT SVF Filter &amp; Modulation</h2>
+        <h2>2. Filter Model &amp; Modulation</h2>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Filter Model</span></div>
+          <select id="p-filterType">
+            <option value="0" selected>TPT SVF 12dB</option>
+            <option value="1">ZDF Ladder 24dB</option>
+          </select>
+        </div>
         <div class="ctrl">
           <div class="ctrl-top"><span>Cutoff</span><span class="ctrl-val" id="v-cutoff">1800 Hz</span></div>
           <input id="p-cutoff" type="range" min="40" max="14000" step="10" value="1800" />
@@ -168,7 +202,7 @@
     <!-- Chords + Interactive Keyboard -->
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <h2>Playable Keyboard (Mouse or Keys A–K)</h2>
+        <h2>Playable Keyboard (Mouse, Keys A–K, or WebMIDI)</h2>
         <div class="chords">
           <button class="btn secondary" data-chord="48,55,59,64">Cmaj7</button>
           <button class="btn secondary" data-chord="45,52,55,59,64">Amin9</button>
@@ -184,7 +218,88 @@
     let audioCtx = null;
     let workletNode = null;
     let analyser = null;
+    let midiAccess = null;
     const heldKeys = new Set();
+
+    // Built-in factory presets matching presets/*.json (dsplab.preset/v1)
+    const FACTORY_PRESETS = {
+      warm_pad: {
+        schema: "dsplab.preset/v1",
+        name: "Warm Pad",
+        params: {
+          waveform: 1,
+          filter_type: 0,
+          cutoff_hz: 1150,
+          resonance_q: 1.2,
+          filter_env_amount: 0.35,
+          lfo_rate_hz: 0.35,
+          lfo_depth: 0.28,
+          drive: 1.6,
+          delay_mix: 0.35,
+          master_gain: 0.35,
+          spectral_mode: 0,
+          spectral_threshold: 0.05,
+          spectral_mix: 0.0,
+        },
+      },
+      acid_lead: {
+        schema: "dsplab.preset/v1",
+        name: "Acid Lead",
+        params: {
+          waveform: 2,
+          filter_type: 1,
+          cutoff_hz: 520,
+          resonance_q: 5.8,
+          filter_env_amount: 0.82,
+          lfo_rate_hz: 3.2,
+          lfo_depth: 0.12,
+          drive: 4.2,
+          delay_mix: 0.22,
+          master_gain: 0.34,
+          spectral_mode: 0,
+          spectral_threshold: 0.05,
+          spectral_mix: 0.0,
+        },
+      },
+      glass_freeze: {
+        schema: "dsplab.preset/v1",
+        name: "Glass Freeze",
+        params: {
+          waveform: 0,
+          filter_type: 0,
+          cutoff_hz: 4800,
+          resonance_q: 2.4,
+          filter_env_amount: 0.5,
+          lfo_rate_hz: 0.65,
+          lfo_depth: 0.18,
+          drive: 1.1,
+          delay_mix: 0.4,
+          master_gain: 0.38,
+          spectral_mode: 2,
+          spectral_threshold: 0.08,
+          spectral_mix: 0.72,
+        },
+      },
+      detuned_brass: {
+        schema: "dsplab.preset/v1",
+        name: "Detuned Brass",
+        params: {
+          waveform: 1,
+          filter_type: 1,
+          cutoff_hz: 900,
+          resonance_q: 2.1,
+          filter_env_amount: 0.68,
+          lfo_rate_hz: 5.2,
+          lfo_depth: 0.08,
+          drive: 2.4,
+          delay_mix: 0.2,
+          master_gain: 0.36,
+          spectral_mode: 0,
+          spectral_threshold: 0.05,
+          spectral_mix: 0.0,
+        },
+      },
+    };
 
     const notes = [
       { n: 60, name: "C4", k: "a", sharp: false },
@@ -204,6 +319,16 @@
 
     function post(msg) {
       if (workletNode) workletNode.port.postMessage(msg);
+    }
+
+    function setAudioParamOrPost(paramName, value) {
+      if (!workletNode) return;
+      const param = workletNode.parameters?.get(paramName);
+      if (param && audioCtx) {
+        param.setTargetAtTime(value, audioCtx.currentTime, 0.012);
+      } else {
+        post({ type: paramName, value });
+      }
     }
 
     async function startAudio() {
@@ -238,12 +363,27 @@
 
     document.getElementById("btn-start").addEventListener("click", startAudio);
 
+    function updateAllLabels() {
+      document.getElementById("v-drive").textContent = Number(document.getElementById("p-drive").value).toFixed(1) + "x";
+      document.getElementById("v-delayMix").textContent = Math.round(Number(document.getElementById("p-delayMix").value) * 100) + "%";
+      document.getElementById("v-gain").textContent = Math.round(Number(document.getElementById("p-gain").value) * 100) + "%";
+      document.getElementById("v-cutoff").textContent = Math.round(Number(document.getElementById("p-cutoff").value)) + " Hz";
+      document.getElementById("v-resonance").textContent = Number(document.getElementById("p-resonance").value).toFixed(2);
+      document.getElementById("v-filterEnvAmt").textContent = Number(document.getElementById("p-filterEnvAmt").value).toFixed(2);
+      const r = Number(document.getElementById("p-lfoRate").value);
+      const d = Number(document.getElementById("p-lfoDepth").value);
+      document.getElementById("v-lfo").textContent = `${r.toFixed(1)} Hz · ${Math.round(d * 100)}%`;
+      document.getElementById("v-spectralThreshold").textContent = Math.round(Number(document.getElementById("p-spectralThreshold").value) * 100) + "%";
+      document.getElementById("v-spectralMix").textContent = Math.round(Number(document.getElementById("p-spectralMix").value) * 100) + "%";
+    }
+
     function syncAllParams() {
       post({ type: "waveform", value: Number(document.getElementById("p-waveform").value) });
-      post({ type: "drive", value: Number(document.getElementById("p-drive").value) });
+      post({ type: "filterType", value: Number(document.getElementById("p-filterType").value) });
+      setAudioParamOrPost("drive", Number(document.getElementById("p-drive").value));
       post({ type: "delayMix", value: Number(document.getElementById("p-delayMix").value) });
-      post({ type: "gain", value: Number(document.getElementById("p-gain").value) });
-      post({ type: "cutoff", value: Number(document.getElementById("p-cutoff").value) });
+      setAudioParamOrPost("gain", Number(document.getElementById("p-gain").value));
+      setAudioParamOrPost("cutoff", Number(document.getElementById("p-cutoff").value));
       post({ type: "resonance", value: Number(document.getElementById("p-resonance").value) });
       post({ type: "filterEnvAmt", value: Number(document.getElementById("p-filterEnvAmt").value) });
       post({ type: "lfoRate", value: Number(document.getElementById("p-lfoRate").value) });
@@ -253,19 +393,24 @@
       post({ type: "spectralMix", value: Number(document.getElementById("p-spectralMix").value) });
     }
 
-    const bind = (id, type, fmt) => {
+    const bind = (id, type, fmt, useAudioParam = false) => {
       const el = document.getElementById(id);
       el.addEventListener("input", () => {
         const v = Number(el.value);
         if (fmt) fmt(v);
-        post({ type, value: v });
+        if (useAudioParam) {
+          setAudioParamOrPost(type, v);
+        } else {
+          post({ type, value: v });
+        }
       });
     };
     bind("p-waveform", "waveform");
-    bind("p-drive", "drive", v => (document.getElementById("v-drive").textContent = v.toFixed(1) + "x"));
+    bind("p-filterType", "filterType");
+    bind("p-drive", "drive", v => (document.getElementById("v-drive").textContent = v.toFixed(1) + "x"), true);
     bind("p-delayMix", "delayMix", v => (document.getElementById("v-delayMix").textContent = Math.round(v * 100) + "%"));
-    bind("p-gain", "gain", v => (document.getElementById("v-gain").textContent = Math.round(v * 100) + "%"));
-    bind("p-cutoff", "cutoff", v => (document.getElementById("v-cutoff").textContent = Math.round(v) + " Hz"));
+    bind("p-gain", "gain", v => (document.getElementById("v-gain").textContent = Math.round(v * 100) + "%"), true);
+    bind("p-cutoff", "cutoff", v => (document.getElementById("v-cutoff").textContent = Math.round(v) + " Hz"), true);
     bind("p-resonance", "resonance", v => (document.getElementById("v-resonance").textContent = v.toFixed(2)));
     bind("p-filterEnvAmt", "filterEnvAmt", v => (document.getElementById("v-filterEnvAmt").textContent = v.toFixed(2)));
     const updateLfoLabel = () => {
@@ -278,6 +423,175 @@
     bind("p-spectralMode", "spectralMode");
     bind("p-spectralThreshold", "spectralThreshold", v => (document.getElementById("v-spectralThreshold").textContent = Math.round(v * 100) + "%"));
     bind("p-spectralMix", "spectralMix", v => (document.getElementById("v-spectralMix").textContent = Math.round(v * 100) + "%"));
+
+    // --- Preset & URL-Hash Patch Sharing (#patch=<base64>) ---
+    function getCurrentPatch() {
+      return {
+        schema: "dsplab.preset/v1",
+        name: "Custom Patch",
+        params: {
+          waveform: Number(document.getElementById("p-waveform").value),
+          filter_type: Number(document.getElementById("p-filterType").value),
+          cutoff_hz: Number(document.getElementById("p-cutoff").value),
+          resonance_q: Number(document.getElementById("p-resonance").value),
+          filter_env_amount: Number(document.getElementById("p-filterEnvAmt").value),
+          lfo_rate_hz: Number(document.getElementById("p-lfoRate").value),
+          lfo_depth: Number(document.getElementById("p-lfoDepth").value),
+          drive: Number(document.getElementById("p-drive").value),
+          delay_mix: Number(document.getElementById("p-delayMix").value),
+          master_gain: Number(document.getElementById("p-gain").value),
+          spectral_mode: Number(document.getElementById("p-spectralMode").value),
+          spectral_threshold: Number(document.getElementById("p-spectralThreshold").value),
+          spectral_mix: Number(document.getElementById("p-spectralMix").value),
+        },
+      };
+    }
+
+    function applyPatch(patch) {
+      const p = patch?.params || patch;
+      if (!p || typeof p !== "object") return;
+      const setVal = (id, val) => {
+        if (val === undefined || val === null || Number.isNaN(Number(val))) return;
+        const el = document.getElementById(id);
+        if (el) el.value = String(val);
+      };
+      setVal("p-waveform", p.waveform);
+      setVal("p-filterType", p.filter_type ?? 0);
+      setVal("p-cutoff", p.cutoff_hz);
+      setVal("p-resonance", p.resonance_q);
+      setVal("p-filterEnvAmt", p.filter_env_amount ?? p.filter_env_amt);
+      setVal("p-lfoRate", p.lfo_rate_hz);
+      setVal("p-lfoDepth", p.lfo_depth);
+      setVal("p-drive", p.drive);
+      setVal("p-delayMix", p.delay_mix);
+      setVal("p-gain", p.master_gain);
+      setVal("p-spectralMode", p.spectral_mode);
+      setVal("p-spectralThreshold", p.spectral_threshold);
+      setVal("p-spectralMix", p.spectral_mix);
+      updateAllLabels();
+      syncAllParams();
+    }
+
+    function encodePatchToBase64(patch) {
+      const json = JSON.stringify(patch);
+      return btoa(unescape(encodeURIComponent(json)));
+    }
+
+    function decodePatchFromBase64(b64) {
+      const json = decodeURIComponent(escape(atob(b64)));
+      return JSON.parse(json);
+    }
+
+    function restorePatchFromHash() {
+      const hash = window.location.hash || "";
+      if (!hash.startsWith("#patch=")) return false;
+      try {
+        const b64 = hash.slice("#patch=".length);
+        const patch = decodePatchFromBase64(b64);
+        applyPatch(patch);
+        return true;
+      } catch (err) {
+        console.warn("Failed to restore #patch= from URL hash:", err);
+        return false;
+      }
+    }
+
+    document.querySelectorAll("[data-preset]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.preset;
+        const preset = FACTORY_PRESETS[key];
+        if (!preset) return;
+        document.querySelectorAll("[data-preset]").forEach(b => b.classList.remove("active-preset"));
+        btn.classList.add("active-preset");
+        applyPatch(preset);
+      });
+    });
+
+    document.getElementById("btn-share").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-share");
+      const b64 = encodePatchToBase64(getCurrentPatch());
+      window.location.hash = "patch=" + b64;
+      const url = window.location.href;
+      try {
+        await navigator.clipboard.writeText(url);
+        btn.textContent = "✓ Share URL Copied";
+      } catch {
+        btn.textContent = "✓ Hash Updated";
+      }
+      setTimeout(() => {
+        btn.textContent = "🔗 Copy Share URL";
+      }, 1800);
+    });
+
+    window.addEventListener("hashchange", restorePatchFromHash);
+
+    // --- WebMIDI Hardware Controller Support ---
+    const midiStatusEl = document.getElementById("midi-status");
+    const noteToKeyEl = new Map();
+
+    function handleMidiMessage(ev) {
+      const [status, data1, data2 = 0] = ev.data;
+      const cmd = status & 0xf0;
+      if (cmd === 0x90 && data2 > 0) {
+        const vel = Math.max(0.01, data2 / 127);
+        startAudio().then(() => {
+          post({ type: "noteOn", note: data1, velocity: vel });
+        });
+        const keyEl = noteToKeyEl.get(data1);
+        if (keyEl) keyEl.classList.add("active");
+      } else if (cmd === 0x80 || (cmd === 0x90 && data2 === 0)) {
+        post({ type: "noteOff", note: data1 });
+        const keyEl = noteToKeyEl.get(data1);
+        if (keyEl) keyEl.classList.remove("active");
+      } else if (cmd === 0xb0) {
+        // CC 74 -> Filter Cutoff (exponential 40..14000 Hz)
+        if (data1 === 74) {
+          const hz = Math.round(40 * Math.pow(14000 / 40, data2 / 127));
+          const el = document.getElementById("p-cutoff");
+          el.value = String(hz);
+          document.getElementById("v-cutoff").textContent = hz + " Hz";
+          setAudioParamOrPost("cutoff", hz);
+        }
+        // CC 71 -> Filter Resonance Q (0.5..10.0)
+        if (data1 === 71) {
+          const q = 0.5 + (data2 / 127) * 9.5;
+          const el = document.getElementById("p-resonance");
+          el.value = q.toFixed(2);
+          document.getElementById("v-resonance").textContent = q.toFixed(2);
+          post({ type: "resonance", value: q });
+        }
+      }
+    }
+
+    function bindMidiInputs() {
+      if (!midiAccess) return;
+      const names = [];
+      for (const input of midiAccess.inputs.values()) {
+        input.onmidimessage = handleMidiMessage;
+        names.push(input.name || "MIDI Input");
+      }
+      if (names.length > 0) {
+        midiStatusEl.textContent = `MIDI: ${names.join(", ")}`;
+        midiStatusEl.classList.add("connected");
+      } else {
+        midiStatusEl.textContent = "MIDI: Ready (no devices connected)";
+        midiStatusEl.classList.remove("connected");
+      }
+    }
+
+    document.getElementById("btn-midi").addEventListener("click", async () => {
+      if (!navigator.requestMIDIAccess) {
+        midiStatusEl.textContent = "MIDI: WebMIDI not supported in this browser";
+        return;
+      }
+      try {
+        midiAccess = await navigator.requestMIDIAccess();
+        midiAccess.onstatechange = bindMidiInputs;
+        bindMidiInputs();
+      } catch (err) {
+        midiStatusEl.textContent = `MIDI: Access denied (${err.message || err})`;
+      }
+    });
 
     // Build keyboard
     const kbd = document.getElementById("keyboard");
@@ -299,10 +613,12 @@
       el.addEventListener("pointerleave", up);
       kbd.appendChild(el);
       keyEls.set(k, { n, el });
+      noteToKeyEl.set(n, el);
     });
 
     window.addEventListener("keydown", async (e) => {
       if (e.repeat) return;
+      if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
       const entry = keyEls.get(e.key.toLowerCase());
       if (!entry || heldKeys.has(entry.n)) return;
       await startAudio();
@@ -332,6 +648,10 @@
       btn.addEventListener("pointerleave", release);
     });
     document.getElementById("btn-panic").addEventListener("click", () => post({ type: "reset" }));
+
+    // Restore patch from URL hash on initial page load if present
+    restorePatchFromHash();
+    updateAllLabels();
 
     // Live Oscilloscope + FFT Spectrum
     const timeCanvas = document.getElementById("scope-time");

@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "dsplab/c_api.h"
+#include "dsplab/ladder_filter.hpp"
+#include "dsplab/mod_matrix.hpp"
 #include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/poly_synth.hpp"
@@ -222,6 +224,172 @@ void testStftColaAndFreeze() {
   check(energy > 1.0f, "STFT Freeze should sustain energy on silence");
 }
 
+void testFixedModMatrix() {
+  dsplab::FixedModMatrix<8> matrix;
+  check(matrix.capacity() == 8, "FixedModMatrix<8> capacity should be 8");
+
+  // Empty matrix evaluates to 0
+  check(matrix.evaluateDest(dsplab::ModDest::Cutoff, 1.0f, -0.5f, 0.8f) == 0.0f,
+        "Empty FixedModMatrix should evaluate to 0");
+
+  // Bipolar accumulation across multiple sources to Cutoff
+  matrix.setSlot(0, dsplab::ModSource::Env, dsplab::ModDest::Cutoff, 2.0f);
+  matrix.setSlot(1, dsplab::ModSource::Lfo, dsplab::ModDest::Cutoff, -1.5f);
+  matrix.setSlot(2, dsplab::ModSource::Velocity, dsplab::ModDest::Resonance, 0.5f);
+  matrix.setSlot(3, dsplab::ModSource::Env, dsplab::ModDest::Drive, -0.25f);
+  matrix.setSlot(4, dsplab::ModSource::Velocity, dsplab::ModDest::Gain, 0.8f);
+  matrix.setSlot(5, dsplab::ModSource::Env, dsplab::ModDest::Cutoff, 10.0f, false); // disabled
+  matrix.setSlot(99, dsplab::ModSource::Env, dsplab::ModDest::Cutoff, 100.0f);     // out-of-range ignored
+
+  const float cutoffMod = matrix.evaluateDest(dsplab::ModDest::Cutoff, 0.5f, -0.4f, 0.9f);
+  // 0.5 * 2.0 + (-0.4) * (-1.5) = 1.0 + 0.6 = 1.6
+  check(std::fabs(cutoffMod - 1.6f) < 1e-6f,
+        "FixedModMatrix Cutoff eval mismatch: got " + std::to_string(cutoffMod));
+
+  const float resMod = matrix.evaluateDest(dsplab::ModDest::Resonance, 0.5f, -0.4f, 0.9f);
+  check(std::fabs(resMod - 0.45f) < 1e-6f,
+        "FixedModMatrix Resonance eval mismatch: got " + std::to_string(resMod));
+
+  const float driveMod = matrix.evaluateDest(dsplab::ModDest::Drive, 0.5f, -0.4f, 0.9f);
+  check(std::fabs(driveMod - (-0.125f)) < 1e-6f,
+        "FixedModMatrix Drive eval mismatch: got " + std::to_string(driveMod));
+
+  const float gainMod = matrix.evaluateDest(dsplab::ModDest::Gain, 0.5f, -0.4f, 0.9f);
+  check(std::fabs(gainMod - 0.72f) < 1e-6f,
+        "FixedModMatrix Gain eval mismatch: got " + std::to_string(gainMod));
+
+  matrix.clear();
+  check(matrix.evaluateDest(dsplab::ModDest::Cutoff, 1.0f, 1.0f, 1.0f) == 0.0f,
+        "FixedModMatrix after clear() should evaluate to 0");
+  check(matrix.evaluateDest(dsplab::ModDest::Gain, 1.0f, 1.0f, 1.0f) == 0.0f,
+        "FixedModMatrix Gain after clear() should evaluate to 0");
+}
+
+void testLadderFilter() {
+  // 1. DC gain at zero resonance (~1.0)
+  dsplab::LadderFilter ladder;
+  ladder.prepare(48000.0);
+  ladder.setParams(1000.0f, 0.0f);
+
+  float dcOut = 0.0f;
+  for (int i = 0; i < 4096; ++i) {
+    dcOut = ladder.processSample(0.25f);
+    check(std::isfinite(dcOut), "LadderFilter DC produced non-finite sample");
+  }
+  const float dcGain = dcOut / 0.25f;
+  check(std::fabs(dcGain - 1.0f) < 1e-3f,
+        "LadderFilter DC gain should be ~1.0, got " + std::to_string(dcGain));
+
+  // Small-signal impulse response sum should also be ~1.0 and decay to 0
+  ladder.reset();
+  double irSum = 0.0;
+  float lastIr = 0.0f;
+  for (int i = 0; i < 4096; ++i) {
+    const float y = ladder.processSample(i == 0 ? 1e-3f : 0.0f);
+    check(std::isfinite(y), "LadderFilter impulse produced non-finite sample");
+    irSum += static_cast<double>(y) / 1e-3;
+    lastIr = y;
+  }
+  check(std::fabs(irSum - 1.0) < 2e-3,
+        "LadderFilter small-signal impulse DC gain should be ~1.0, got " + std::to_string(irSum));
+  check(std::fabs(lastIr) < 1e-6f, "LadderFilter impulse tail should decay to ~0");
+
+  // 2. Bounded self-oscillation at max resonance (1.0)
+  ladder.reset();
+  ladder.setParams(800.0f, 1.0f);
+  float peak = 0.0f;
+  double tailEnergy = 0.0;
+  constexpr int kTotal = 24000;
+  for (int i = 0; i < kTotal; ++i) {
+    const float y = ladder.processSample(i == 0 ? 1e-3f : 0.0f);
+    check(std::isfinite(y), "LadderFilter self-oscillation produced NaN/Inf");
+    peak = std::max(peak, std::fabs(y));
+    if (i >= kTotal / 2) {
+      tailEnergy += static_cast<double>(y) * static_cast<double>(y);
+    }
+  }
+  const double tailRms = std::sqrt(tailEnergy / static_cast<double>(kTotal / 2));
+  check(peak < 4.0f, "LadderFilter self-oscillation amplitude blew up: peak=" + std::to_string(peak));
+  check(tailRms > 0.05, "LadderFilter should sustain self-oscillation at resonance=1.0, rms=" + std::to_string(tailRms));
+
+  // 3. C ABI filter type selection (Ladder24dB)
+  dsplab_synth_t* s = dsplab_synth_create(48000.0, 128);
+  dsplab_synth_set_param(s, DSPLAB_PARAM_FILTER_TYPE, 1.0f);
+  dsplab_synth_set_param(s, DSPLAB_PARAM_CUTOFF_HZ, 1200.0f);
+  dsplab_synth_set_param(s, DSPLAB_PARAM_RESONANCE_Q, 8.0f);
+  dsplab_synth_note_on(s, 60, 0.9f);
+  float outL[128]{};
+  float outR[128]{};
+  dsplab_synth_process(s, outL, outR, 128);
+  float energy = 0.0f;
+  for (int i = 0; i < 128; ++i) {
+    check(std::isfinite(outL[i]) && std::isfinite(outR[i]), "C ABI Ladder24dB produced non-finite sample");
+    energy += outL[i] * outL[i];
+  }
+  check(energy > 1e-6f, "C ABI Ladder24dB produced silence after noteOn");
+  dsplab_synth_destroy(s);
+}
+
+void testReleaseStageVoiceStealing() {
+  dsplab::PolySynth synth;
+  synth.prepare(48000.0, 256);
+
+  dsplab::SynthParams p = synth.params();
+  p.attackSec = 0.005f;
+  p.decaySec = 0.01f;
+  p.sustainLevel = 0.8f;
+  p.releaseSec = 0.5f;
+  synth.setParams(p);
+
+  auto hasNote = [&](int midiNote) {
+    for (size_t i = 0; i < dsplab::PolySynth::kMaxVoices; ++i) {
+      if (synth.voiceMidiNote(i) == midiNote) return true;
+    }
+    return false;
+  };
+
+  std::vector<float> outL(256), outR(256);
+  auto advance = [&](size_t frames) {
+    while (frames > 0) {
+      const size_t n = std::min<size_t>(frames, 256);
+      synth.process(outL.data(), outR.data(), n);
+      frames -= n;
+    }
+  };
+
+  // Fill all 8 voices with notes 60..67 (60 is oldest)
+  for (int n = 60; n < 68; ++n) {
+    synth.noteOn(n, 0.9f);
+  }
+  advance(1024); // reach sustain
+
+  // Release note 65 first so its release level decays lower than note 67
+  synth.noteOff(65);
+  advance(4000);
+
+  // Release note 67 later (still releasing, but higher level than note 65)
+  synth.noteOff(67);
+  advance(256);
+
+  // Trigger note 72: must steal note 65 (releasing with lowest level), NOT 60 or 67
+  synth.noteOn(72, 0.9f);
+  check(!hasNote(65), "Voice stealing should steal lowest-level releasing note (65)");
+  check(hasNote(60), "Voice stealing should preserve oldest held note (60) while releasing voices exist");
+  check(hasNote(67), "Voice stealing should preserve higher-level releasing note (67)");
+  check(hasNote(72), "New note (72) should be active");
+
+  // Trigger note 73: must steal note 67 (remaining releasing voice), NOT 60
+  synth.noteOn(73, 0.9f);
+  check(!hasNote(67), "Voice stealing should steal remaining releasing note (67)");
+  check(hasNote(60), "Voice stealing should still preserve oldest held note (60)");
+  check(hasNote(73), "New note (73) should be active");
+
+  // Trigger note 74: no releasing voices left, must fall back to oldest active note (60)
+  synth.noteOn(74, 0.9f);
+  check(!hasNote(60), "Voice stealing fallback should steal oldest active note (60)");
+  check(hasNote(74), "New note (74) should be active");
+}
+
 } // namespace
 
 int main() {
@@ -234,6 +402,9 @@ int main() {
   testOversampledSaturator();
   testZeroPhaseFiltFilt();
   testStftColaAndFreeze();
+  testFixedModMatrix();
+  testLadderFilter();
+  testReleaseStageVoiceStealing();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

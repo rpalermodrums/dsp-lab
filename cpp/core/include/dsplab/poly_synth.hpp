@@ -8,13 +8,20 @@
 
 #include "dsplab/adsr.hpp"
 #include "dsplab/delay.hpp"
+#include "dsplab/ladder_filter.hpp"
 #include "dsplab/lfo.hpp"
+#include "dsplab/mod_matrix.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/saturator.hpp"
 #include "dsplab/smoother.hpp"
 #include "dsplab/svf.hpp"
 
 namespace dsplab {
+
+enum class FilterType : uint8_t {
+  SvfLowpass = 0,
+  Ladder24dB = 1
+};
 
 struct SynthParams {
   Waveform waveform = Waveform::Saw;
@@ -32,6 +39,7 @@ struct SynthParams {
   float delayFeedback = 0.35f;
   float delayMix = 0.25f;
   float masterGain = 0.35f;
+  FilterType filterType = FilterType::SvfLowpass;
 };
 
 /// 8-voice polyphonic subtractive synth:
@@ -48,6 +56,7 @@ public:
       v.osc.prepare(sampleRate_);
       v.filter.prepare(sampleRate_);
       v.filter.setMode(SvfMode::Lowpass);
+      v.ladderFilter.prepare(sampleRate_);
       v.env.prepare(sampleRate_);
       v.active = false;
       v.midiNote = -1;
@@ -75,6 +84,7 @@ public:
     for (auto& v : voices_) {
       v.osc.reset();
       v.filter.reset();
+      v.ladderFilter.reset();
       v.env.reset();
       v.active = false;
       v.midiNote = -1;
@@ -113,6 +123,12 @@ public:
   }
 
   [[nodiscard]] const SynthParams& params() const noexcept { return params_; }
+  [[nodiscard]] int voiceMidiNote(size_t index) const noexcept {
+    return index < kMaxVoices ? voices_[index].midiNote : -1;
+  }
+  [[nodiscard]] bool voiceIsReleasing(size_t index) const noexcept {
+    return index < kMaxVoices ? voices_[index].env.isReleasing() : false;
+  }
 
   void noteOn(int midiNote, float velocity) noexcept {
     if (velocity <= 0.0f) {
@@ -121,12 +137,26 @@ public:
     }
     Voice* chosen = nullptr;
 
+    // 1. Prefer idle voices
     for (auto& v : voices_) {
       if (!v.env.isActive()) {
         chosen = &v;
         break;
       }
     }
+    // 2. Release-stage-first stealing: lowest envelope level (tie-break: oldest age)
+    if (!chosen) {
+      for (auto& v : voices_) {
+        if (v.env.isReleasing()) {
+          if (!chosen ||
+              v.env.level() < chosen->env.level() ||
+              (v.env.level() == chosen->env.level() && v.age < chosen->age)) {
+            chosen = &v;
+          }
+        }
+      }
+    }
+    // 3. Fallback: oldest active voice
     if (!chosen) {
       chosen = &voices_[0];
       for (auto& v : voices_) {
@@ -143,6 +173,7 @@ public:
     chosen->osc.setFrequency(freq);
     chosen->osc.reset(0.0);
     chosen->filter.reset();
+    chosen->ladderFilter.reset();
     chosen->env.setParams(params_.attackSec, params_.decaySec, params_.sustainLevel, params_.releaseSec);
     chosen->env.noteOn();
   }
@@ -180,8 +211,14 @@ public:
         // Exponential octave modulation (Env + LFO) -> musical pitch-proportional sweeps
         const float octaves = envVal * envAmt * 4.0f + lfoMod;
         const float modCutoff = std::clamp(baseCutoff * std::exp2(octaves), 20.0f, maxCutoff);
-        v.filter.setParams(modCutoff, q);
-        sum += v.filter.processSample(raw);
+        if (params_.filterType == FilterType::Ladder24dB) {
+          const float ladderRes = std::clamp((q - 0.5f) / 11.5f, 0.0f, 1.0f);
+          v.ladderFilter.setParams(modCutoff, ladderRes);
+          sum += v.ladderFilter.processSample(raw);
+        } else {
+          v.filter.setParams(modCutoff, q);
+          sum += v.filter.processSample(raw);
+        }
       }
 
       // 2x oversampled soft saturation + master gain
@@ -203,6 +240,7 @@ private:
   struct Voice {
     PolyBlepOscillator osc;
     TptSvf filter;
+    LadderFilter ladderFilter;
     AdsrEnvelope env;
     int midiNote = -1;
     float velocity = 0.0f;

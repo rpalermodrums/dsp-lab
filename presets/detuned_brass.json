@@ -1,0 +1,25 @@
+{
+  "schema": "dsplab.preset/v1",
+  "name": "Detuned Brass",
+  "params": {
+    "waveform": 1,
+    "filter_type": 1,
+    "cutoff_hz": 900.0,
+    "resonance_q": 2.1,
+    "filter_env_amount": 0.68,
+    "lfo_rate_hz": 5.2,
+    "lfo_depth": 0.08,
+    "drive": 2.4,
+    "attack_sec": 0.075,
+    "decay_sec": 0.32,
+    "sustain_level": 0.72,
+    "release_sec": 0.28,
+    "delay_time_sec": 0.24,
+    "delay_feedback": 0.28,
+    "delay_mix": 0.2,
+    "master_gain": 0.36,
+    "spectral_mode": 0,
+    "spectral_threshold": 0.05,
+    "spectral_mix": 0.0
+  }
+}

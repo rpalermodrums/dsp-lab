@@ -80,6 +80,16 @@ impl AdsrEnvelope {
     }
 
     #[inline]
+    pub fn is_releasing(&self) -> bool {
+        self.stage == Stage::Release
+    }
+
+    #[inline]
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+
+    #[inline]
     pub fn next(&mut self) -> f32 {
         match self.stage {
             Stage::Idle => 0.0,

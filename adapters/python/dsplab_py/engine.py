@@ -3,9 +3,10 @@ from __future__ import annotations
 import array
 import ctypes
 from enum import IntEnum
+import json
 from pathlib import Path
 import sys
-from typing import Literal
+from typing import Any, Literal
 
 
 class ParamId(IntEnum):
@@ -24,6 +25,54 @@ class ParamId(IntEnum):
     LFO_RATE_HZ = 12
     LFO_DEPTH = 13
     DRIVE = 14
+    FILTER_TYPE = 15
+
+
+_WAVEFORM_ALIASES: dict[str, float] = {
+    "sine": 0.0,
+    "saw": 1.0,
+    "sawtooth": 1.0,
+    "square": 2.0,
+}
+
+_FILTER_TYPE_ALIASES: dict[str, float] = {
+    "svf": 0.0,
+    "svf_lowpass": 0.0,
+    "tpt_svf": 0.0,
+    "ladder": 1.0,
+    "ladder_24db": 1.0,
+    "zdf_ladder": 1.0,
+}
+
+PRESET_PARAM_MAP: dict[str, ParamId] = {
+    "waveform": ParamId.WAVEFORM,
+    "cutoff_hz": ParamId.CUTOFF_HZ,
+    "resonance_q": ParamId.RESONANCE_Q,
+    "attack_sec": ParamId.ATTACK_SEC,
+    "decay_sec": ParamId.DECAY_SEC,
+    "sustain_level": ParamId.SUSTAIN_LEVEL,
+    "release_sec": ParamId.RELEASE_SEC,
+    "delay_time_sec": ParamId.DELAY_TIME_SEC,
+    "delay_feedback": ParamId.DELAY_FEEDBACK,
+    "delay_mix": ParamId.DELAY_MIX,
+    "master_gain": ParamId.MASTER_GAIN,
+    "filter_env_amount": ParamId.FILTER_ENV_AMT,
+    "filter_env_amt": ParamId.FILTER_ENV_AMT,
+    "lfo_rate_hz": ParamId.LFO_RATE_HZ,
+    "lfo_depth": ParamId.LFO_DEPTH,
+    "drive": ParamId.DRIVE,
+    "filter_type": ParamId.FILTER_TYPE,
+}
+
+
+def _coerce_param_value(param_id: ParamId, raw_value: Any) -> float:
+    if isinstance(raw_value, str):
+        key = raw_value.strip().lower()
+        if param_id == ParamId.WAVEFORM and key in _WAVEFORM_ALIASES:
+            return _WAVEFORM_ALIASES[key]
+        if param_id == ParamId.FILTER_TYPE and key in _FILTER_TYPE_ALIASES:
+            return _FILTER_TYPE_ALIASES[key]
+    return float(raw_value)
 
 
 def _lib_ext() -> str:
@@ -115,6 +164,10 @@ class PolySynthEngine:
     def set_param(self, param: ParamId, value: float) -> None:
         self._lib.dsplab_synth_set_param(self._handle, int(param), float(value))
 
+    def load_preset(self, json_path: str | Path) -> dict[str, Any]:
+        """Load and apply a dsplab.preset/v1 JSON preset to this engine."""
+        return load_preset(self, json_path)
+
     def process_into_numpy(self, out_l, out_r) -> None:
         """Zero-copy render directly into C-contiguous float32 NumPy arrays."""
         if out_l.dtype != "float32" or out_r.dtype != "float32":
@@ -148,3 +201,25 @@ class PolySynthEngine:
 
     def __del__(self) -> None:
         self.close()
+
+
+def load_preset(engine: PolySynthEngine, json_path: str | Path) -> dict[str, Any]:
+    """Read a dsplab.preset/v1 JSON file and apply all supported params to engine."""
+    path = Path(json_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Preset {path} must be a JSON object")
+    schema = data.get("schema")
+    if schema != "dsplab.preset/v1":
+        raise ValueError(
+            f"Unsupported preset schema in {path}: expected 'dsplab.preset/v1', got {schema!r}"
+        )
+    params = data.get("params")
+    if not isinstance(params, dict):
+        raise ValueError(f"Preset {path} missing 'params' object")
+
+    for key, raw_value in params.items():
+        param_id = PRESET_PARAM_MAP.get(key)
+        if param_id is not None:
+            engine.set_param(param_id, _coerce_param_value(param_id, raw_value))
+    return data

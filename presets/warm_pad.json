@@ -1,0 +1,25 @@
+{
+  "schema": "dsplab.preset/v1",
+  "name": "Warm Pad",
+  "params": {
+    "waveform": 1,
+    "filter_type": 0,
+    "cutoff_hz": 1150.0,
+    "resonance_q": 1.2,
+    "filter_env_amount": 0.35,
+    "lfo_rate_hz": 0.35,
+    "lfo_depth": 0.28,
+    "drive": 1.6,
+    "attack_sec": 0.45,
+    "decay_sec": 0.6,
+    "sustain_level": 0.8,
+    "release_sec": 1.2,
+    "delay_time_sec": 0.38,
+    "delay_feedback": 0.42,
+    "delay_mix": 0.35,
+    "master_gain": 0.35,
+    "spectral_mode": 0,
+    "spectral_threshold": 0.05,
+    "spectral_mix": 0.0
+  }
+}

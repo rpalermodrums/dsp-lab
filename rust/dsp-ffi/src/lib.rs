@@ -1,6 +1,6 @@
 use std::slice;
 
-use dsp_core::{PolySynth, Waveform};
+use dsp_core::{FilterType, PolySynth, Waveform};
 
 #[repr(C)]
 pub struct DspLabSynth {
@@ -62,6 +62,7 @@ pub unsafe extern "C" fn dsplab_synth_set_param(synth: *mut DspLabSynth, param: 
             12 => p.lfo_rate_hz = value,
             13 => p.lfo_depth = value,
             14 => p.drive = value,
+            15 => p.filter_type = FilterType::from(value as u8),
             _ => {}
         }
         s.inner.set_params(p);

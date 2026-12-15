@@ -1,6 +1,8 @@
 pub mod adsr;
 pub mod delay;
+pub mod ladder_filter;
 pub mod lfo;
+pub mod mod_matrix;
 pub mod offline_ops;
 pub mod oscillator;
 pub mod poly_synth;
@@ -11,10 +13,12 @@ pub mod svf;
 
 pub use adsr::AdsrEnvelope;
 pub use delay::FractionalDelayLine;
+pub use ladder_filter::LadderFilter;
 pub use lfo::SineLfo;
+pub use mod_matrix::{FixedModMatrix, ModDest, ModRoute, ModSource};
 pub use offline_ops::{normalize_stereo_peak, zero_phase_filtfilt};
 pub use oscillator::{PolyBlepOscillator, Waveform};
-pub use poly_synth::{PolySynth, SynthParams};
+pub use poly_synth::{FilterType, PolySynth, SynthParams};
 pub use saturator::OversampledSaturator;
 pub use smoother::OnePoleSmoother;
 pub use stft::{SpectralMode, StftProcessor};

@@ -1,5 +1,6 @@
 use crate::adsr::AdsrEnvelope;
 use crate::delay::FractionalDelayLine;
+use crate::ladder_filter::LadderFilter;
 use crate::lfo::SineLfo;
 use crate::oscillator::{PolyBlepOscillator, Waveform};
 use crate::saturator::OversampledSaturator;
@@ -8,9 +9,26 @@ use crate::svf::{SvfMode, TptSvf};
 
 pub const MAX_VOICES: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FilterType {
+    SvfLowpass = 0,
+    Ladder24dB = 1,
+}
+
+impl From<u8> for FilterType {
+    fn from(v: u8) -> Self {
+        match v {
+            1 => Self::Ladder24dB,
+            _ => Self::SvfLowpass,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SynthParams {
     pub waveform: Waveform,
+    pub filter_type: FilterType,
     pub cutoff_hz: f32,
     pub resonance_q: f32,
     pub filter_env_amount: f32,
@@ -31,6 +49,7 @@ impl Default for SynthParams {
     fn default() -> Self {
         Self {
             waveform: Waveform::Saw,
+            filter_type: FilterType::SvfLowpass,
             cutoff_hz: 1800.0,
             resonance_q: 1.5,
             filter_env_amount: 0.45,
@@ -53,6 +72,7 @@ impl Default for SynthParams {
 struct Voice {
     osc: PolyBlepOscillator,
     filter: TptSvf,
+    ladder: LadderFilter,
     env: AdsrEnvelope,
     midi_note: i32,
     velocity: f32,
@@ -113,6 +133,7 @@ impl PolySynth {
             v.osc.prepare(self.sample_rate);
             v.filter.prepare(self.sample_rate);
             v.filter.set_mode(SvfMode::Lowpass);
+            v.ladder.prepare(self.sample_rate);
             v.env.prepare(self.sample_rate);
             v.active = false;
             v.midi_note = -1;
@@ -138,6 +159,7 @@ impl PolySynth {
         for v in &mut self.voices {
             v.osc.reset(0.0);
             v.filter.reset();
+            v.ladder.reset();
             v.env.reset();
             v.active = false;
             v.midi_note = -1;
@@ -190,10 +212,27 @@ impl PolySynth {
             self.note_off(midi_note);
             return;
         }
+        // Release-stage-first voice stealing:
+        // 1) idle voice
+        // 2) releasing voice with lowest envelope level (oldest tie-breaker)
+        // 3) oldest active voice
         let chosen_idx = self
             .voices
             .iter()
             .position(|v| !v.env.is_active())
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.env.is_releasing())
+                    .min_by(|(_, a), (_, b)| {
+                        a.env
+                            .level()
+                            .total_cmp(&b.env.level())
+                            .then_with(|| a.age.cmp(&b.age))
+                    })
+                    .map(|(i, _)| i)
+            })
             .unwrap_or_else(|| {
                 self.voices
                     .iter()
@@ -214,6 +253,7 @@ impl PolySynth {
         v.osc.set_frequency(freq);
         v.osc.reset(0.0);
         v.filter.reset();
+        v.ladder.reset();
         v.env.set_params(
             self.params.attack_sec,
             self.params.decay_sec,
@@ -256,8 +296,17 @@ impl PolySynth {
                 let raw = v.osc.next() * v.velocity * env_val;
                 let octaves = env_val * env_amt * 4.0 + lfo_mod;
                 let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
-                v.filter.set_params(mod_cutoff, q);
-                sum += v.filter.process_sample(raw);
+                match self.params.filter_type {
+                    FilterType::SvfLowpass => {
+                        v.filter.set_params(mod_cutoff, q);
+                        sum += v.filter.process_sample(raw);
+                    }
+                    FilterType::Ladder24dB => {
+                        let norm_res = ((q - 0.5) / 11.5).clamp(0.0, 1.0);
+                        v.ladder.set_params(mod_cutoff, norm_res);
+                        sum += v.ladder.process_sample(raw);
+                    }
+                }
             }
 
             let dry = self.saturator.process_sample(sum * 0.45, drive) * gain;
@@ -351,5 +400,72 @@ mod tests {
         for k in 1..100 {
             assert!((ir[mid - k] - ir[mid + k]).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn release_stage_first_voice_stealing() {
+        let mut synth = PolySynth::new();
+        synth.prepare(48_000.0, 256);
+        let mut p = synth.params();
+        p.attack_sec = 0.005;
+        p.release_sec = 0.5;
+        synth.set_params(p);
+
+        // Fill all 8 voices (notes 60..68)
+        for n in 60..68 {
+            synth.note_on(n, 0.8);
+        }
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        synth.process(&mut l, &mut r);
+
+        // Release note 65 first (newer than 60..64), let it decay further
+        synth.note_off(65);
+        synth.process(&mut l, &mut r);
+        synth.process(&mut l, &mut r);
+
+        // Release note 66 later (higher remaining level than 65)
+        synth.note_off(66);
+        synth.process(&mut l, &mut r);
+
+        // Next note should steal voice 5 (note 65, lowest releasing level), NOT voice 0 (note 60, oldest active)
+        synth.note_on(72, 0.9);
+        assert_eq!(synth.voices[5].midi_note, 72);
+        assert_eq!(synth.voices[0].midi_note, 60);
+
+        // Next note should steal voice 6 (note 66, remaining releasing voice)
+        synth.note_on(74, 0.9);
+        assert_eq!(synth.voices[6].midi_note, 74);
+        assert_eq!(synth.voices[0].midi_note, 60);
+
+        // Now all 8 voices are active (none releasing); next note steals oldest active (voice 0, note 60)
+        synth.note_on(76, 0.9);
+        assert_eq!(synth.voices[0].midi_note, 76);
+    }
+
+    #[test]
+    fn ladder_filter_mode_renders_finite_audio() {
+        let mut synth = PolySynth::new();
+        synth.prepare(48_000.0, 256);
+        let mut p = synth.params();
+        p.filter_type = FilterType::Ladder24dB;
+        p.cutoff_hz = 900.0;
+        p.resonance_q = 6.0;
+        synth.set_params(p);
+        synth.note_on(48, 0.85);
+        synth.note_on(55, 0.8);
+
+        let mut l = vec![0.0_f32; 2048];
+        let mut r = vec![0.0_f32; 2048];
+        synth.process(&mut l, &mut r);
+
+        let peak = l
+            .iter()
+            .chain(r.iter())
+            .fold(0.0_f32, |acc, &x| {
+                assert!(x.is_finite());
+                acc.max(x.abs())
+            });
+        assert!(peak > 0.01, "expected audible output in Ladder24dB mode, peak={peak}");
     }
 }

@@ -50,6 +50,9 @@ void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, floa
     case DSPLAB_PARAM_LFO_RATE_HZ:    p.lfoRateHz = value; break;
     case DSPLAB_PARAM_LFO_DEPTH:      p.lfoDepth = value; break;
     case DSPLAB_PARAM_DRIVE:          p.drive = value; break;
+    case DSPLAB_PARAM_FILTER_TYPE:
+      p.filterType = (value >= 0.5f) ? dsplab::FilterType::Ladder24dB : dsplab::FilterType::SvfLowpass;
+      break;
   }
   synth->impl.setParams(p);
 }

@@ -1,4 +1,4 @@
-use dsp_core::{PolySynth, SpectralMode, StftProcessor, Waveform};
+use dsp_core::{FilterType, PolySynth, SpectralMode, StftProcessor, Waveform};
 use wasm_bindgen::prelude::*;
 
 /// Exposes the WASM linear memory so JS/TS can construct zero-copy Float32Array views.
@@ -52,6 +52,12 @@ impl WasmPolySynth {
     pub fn set_waveform(&mut self, wf: u8) {
         let mut p = self.synth.params();
         p.waveform = Waveform::from(wf);
+        self.synth.set_params(p);
+    }
+
+    pub fn set_filter_type(&mut self, filter_type: u8) {
+        let mut p = self.synth.params();
+        p.filter_type = FilterType::from(filter_type);
         self.synth.set_params(p);
     }
 
