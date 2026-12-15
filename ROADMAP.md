@@ -139,5 +139,5 @@ Factory presets live in [`presets/`](presets/) and share a single flat, numeric 
 
 - `waveform`: `0` = Sine, `1` = Saw, `2` = Square
 - `filter_type`: `0` = TPT SVF 12dB, `1` = ZDF Ladder 24dB
-- `spectral_mode`: `0` = Off (zero latency), `1` = Spectral Gate, `2` = Spectral Freeze, `3` = Robotize
-- `unison_voices`: `1..7` (default `1`), `unison_detune_cents`: `0.0..50.0` (default `12.0`), `pitch_bend_range_semis`: `1.0..48.0` (default `48.0`)
+- `unison_voices`: `1..7` (optional, default `1`), `unison_detune_cents`: `0.0..50.0` (optional, default `12.0`), `pitch_bend_range_semis`: `1.0..48.0` (optional, default `48.0`) — all 19 `PolySynth` `ParamId` (`0..18`) fields round-trip losslessly via `DspLabPresetSnapshot` (Gate `E6`).
+- `spectral_mode` (`0` = Off, `1` = Spectral Gate, `2` = Spectral Freeze, `3` = Robotize), `spectral_threshold`, `spectral_mix`: optional `StftProcessor` stage fields consumed by browser/standalone spectral-chain presets (`presets/glass_freeze.json`) and ignored when loading into `PolySynthEngine` alone.
