@@ -11,9 +11,11 @@
 #include "dsplab/oscillator.hpp"
 #include "dsplab/poly_synth.hpp"
 #include "dsplab/saturator.hpp"
+#include "dsplab/simd.hpp"
 #include "dsplab/spsc_queue.hpp"
 #include "dsplab/stft.hpp"
 #include "dsplab/svf.hpp"
+#include "dsplab/unison_osc.hpp"
 
 namespace {
 
@@ -390,6 +392,132 @@ void testReleaseStageVoiceStealing() {
   check(hasNote(74), "New note (74) should be active");
 }
 
+void testSimdFloat4() {
+  using dsplab::SimdFloat4;
+
+  const SimdFloat4 s = SimdFloat4::splat(2.5f);
+  alignas(16) float out[4]{};
+  s.store(out);
+  for (int i = 0; i < 4; ++i) {
+    check(std::fabs(out[i] - 2.5f) < 1e-6f, "SimdFloat4::splat/store lane mismatch");
+  }
+  check(std::fabs(s.horizontalSum() - 10.0f) < 1e-6f,
+        "SimdFloat4 splat horizontalSum mismatch: got " + std::to_string(s.horizontalSum()));
+
+  alignas(16) const float arrA[4] = {1.0f, -2.0f, 3.5f, 4.0f};
+  alignas(16) const float arrB[4] = {0.5f, 4.0f, -1.5f, 2.0f};
+  alignas(16) const float arrC[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+  const SimdFloat4 a = SimdFloat4::load(arrA);
+  const SimdFloat4 b = SimdFloat4::load(arrB);
+  const SimdFloat4 c = SimdFloat4::load(arrC);
+
+  (a + b).store(out);
+  const float expectedAdd[4] = {1.5f, 2.0f, 2.0f, 6.0f};
+  for (int i = 0; i < 4; ++i) {
+    check(std::fabs(out[i] - expectedAdd[i]) < 1e-6f, "SimdFloat4 operator+ mismatch");
+  }
+
+  (a - b).store(out);
+  const float expectedSub[4] = {0.5f, -6.0f, 5.0f, 2.0f};
+  for (int i = 0; i < 4; ++i) {
+    check(std::fabs(out[i] - expectedSub[i]) < 1e-6f, "SimdFloat4 operator- mismatch");
+  }
+
+  (a * b).store(out);
+  const float expectedMul[4] = {0.5f, -8.0f, -5.25f, 8.0f};
+  for (int i = 0; i < 4; ++i) {
+    check(std::fabs(out[i] - expectedMul[i]) < 1e-6f, "SimdFloat4 operator* mismatch");
+  }
+
+  const SimdFloat4 fmaRes = SimdFloat4::fma(a, b, c);
+  fmaRes.store(out);
+  const float expectedFma[4] = {1.5f, -7.0f, -4.25f, 9.0f};
+  for (int i = 0; i < 4; ++i) {
+    check(std::fabs(out[i] - expectedFma[i]) < 1e-6f, "SimdFloat4 fma mismatch");
+  }
+
+  check(std::fabs(a.horizontalSum() - 6.5f) < 1e-6f,
+        "SimdFloat4 a.horizontalSum mismatch: got " + std::to_string(a.horizontalSum()));
+  check(std::fabs(fmaRes.horizontalSum() - (-0.75f)) < 1e-6f,
+        "SimdFloat4 fma.horizontalSum mismatch: got " + std::to_string(fmaRes.horizontalSum()));
+}
+
+void testUnisonOscillator() {
+  constexpr double kSr = 48000.0;
+
+  // 1. 1-voice exact parity with standalone PolyBlepOscillator (L == R == osc.next())
+  for (auto wf : {dsplab::Waveform::Sine, dsplab::Waveform::Saw, dsplab::Waveform::Square}) {
+    dsplab::PolyBlepOscillator ref;
+    ref.prepare(kSr);
+    ref.setWaveform(wf);
+    ref.setFrequency(440.0);
+    ref.reset(0.0);
+
+    dsplab::UnisonOscillator uni;
+    uni.prepare(kSr);
+    uni.setWaveform(wf);
+    uni.setUnison(1, 18.0f);
+    uni.setFrequency(440.0);
+    uni.reset(0.0);
+
+    float maxDiff = 0.0f;
+    for (int i = 0; i < 1024; ++i) {
+      const float r = ref.next();
+      const auto s = uni.next();
+      check(s.left == s.right, "UnisonOscillator 1-voice must be centered (L == R)");
+      maxDiff = std::max(maxDiff, std::fabs(s.left - r));
+    }
+    check(maxDiff == 0.0f, "UnisonOscillator 1-voice parity mismatch: maxDiff=" + std::to_string(maxDiff));
+  }
+
+  // 2. 5-voice stereo spread & finite bounds
+  dsplab::UnisonOscillator uni5;
+  uni5.prepare(kSr);
+  uni5.setWaveform(dsplab::Waveform::Saw);
+  uni5.setUnison(5, 20.0f);
+  uni5.setFrequency(220.0);
+  uni5.reset(0.0);
+
+  double energyL = 0.0;
+  double energyR = 0.0;
+  double diffEnergy = 0.0;
+  for (int i = 0; i < 2048; ++i) {
+    const auto s = uni5.next();
+    check(std::isfinite(s.left) && std::isfinite(s.right), "UnisonOscillator 5-voice produced NaN/Inf");
+    check(std::fabs(s.left) <= 3.0f && std::fabs(s.right) <= 3.0f,
+          "UnisonOscillator 5-voice exceeded safe amplitude bounds");
+    energyL += static_cast<double>(s.left) * static_cast<double>(s.left);
+    energyR += static_cast<double>(s.right) * static_cast<double>(s.right);
+    const double d = static_cast<double>(s.left) - static_cast<double>(s.right);
+    diffEnergy += d * d;
+  }
+  check(energyL > 10.0 && energyR > 10.0, "UnisonOscillator 5-voice energy too low");
+  check(diffEnergy > 1.0, "UnisonOscillator 5-voice failed to produce stereo spread");
+
+  // 3. C ABI unison params produce true stereo width through PolySynth (even with delayMix=0)
+  dsplab_synth_t* synth = dsplab_synth_create(kSr, 256);
+  dsplab_synth_set_param(synth, DSPLAB_PARAM_DELAY_MIX, 0.0f);
+  dsplab_synth_set_param(synth, DSPLAB_PARAM_UNISON_VOICES, 5.0f);
+  dsplab_synth_set_param(synth, DSPLAB_PARAM_UNISON_DETUNE_CENTS, 20.0f);
+  dsplab_synth_note_on(synth, 60, 0.9f);
+
+  std::vector<float> outL(1024), outR(1024);
+  dsplab_synth_process(synth, outL.data(), outR.data(), 1024);
+
+  double synthDiffEnergy = 0.0;
+  double synthEnergyL = 0.0;
+  for (size_t i = 0; i < 1024; ++i) {
+    check(std::isfinite(outL[i]) && std::isfinite(outR[i]), "C ABI Unison PolySynth produced non-finite sample");
+    synthEnergyL += static_cast<double>(outL[i]) * static_cast<double>(outL[i]);
+    const double d = static_cast<double>(outL[i]) - static_cast<double>(outR[i]);
+    synthDiffEnergy += d * d;
+  }
+  check(synthEnergyL > 1e-4, "C ABI Unison PolySynth produced silence");
+  check(synthDiffEnergy > 1e-4, "C ABI Unison PolySynth failed to preserve stereo width");
+  dsplab_synth_destroy(synth);
+}
+
 } // namespace
 
 int main() {
@@ -405,6 +533,8 @@ int main() {
   testFixedModMatrix();
   testLadderFilter();
   testReleaseStageVoiceStealing();
+  testSimdFloat4();
+  testUnisonOscillator();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

@@ -25,7 +25,9 @@ typedef enum dsplab_param_id {
   DSPLAB_PARAM_LFO_RATE_HZ = 12,
   DSPLAB_PARAM_LFO_DEPTH = 13,
   DSPLAB_PARAM_DRIVE = 14,
-  DSPLAB_PARAM_FILTER_TYPE = 15
+  DSPLAB_PARAM_FILTER_TYPE = 15,
+  DSPLAB_PARAM_UNISON_VOICES = 16,
+  DSPLAB_PARAM_UNISON_DETUNE_CENTS = 17
 } dsplab_param_id_t;
 
 dsplab_synth_t* dsplab_synth_create(double sample_rate, size_t max_block_size);

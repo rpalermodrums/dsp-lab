@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "dsplab/rt_attributes.hpp"
 #include "dsplab/svf.hpp"
 
 namespace dsplab {
@@ -25,7 +26,7 @@ public:
     prevInput_ = 0.0f;
   }
 
-  [[nodiscard]] float processSample(float x, float drive) noexcept {
+  [[nodiscard]] float processSample(float x, float drive) noexcept DSPLAB_NONBLOCKING {
     const float d = std::clamp(drive, 1.0f, 10.0f);
     const float norm = 1.0f / std::tanh(d);
 

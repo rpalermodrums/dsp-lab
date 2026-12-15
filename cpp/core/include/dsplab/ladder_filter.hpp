@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "dsplab/rt_attributes.hpp"
+
 namespace dsplab {
 
 /// 4-pole (24 dB/oct) nonlinear Zero-Delay Feedback Moog-style transistor ladder filter.
@@ -30,7 +32,7 @@ public:
     updateCoefficients();
   }
 
-  [[nodiscard]] float processSample(float x) noexcept {
+  [[nodiscard]] float processSample(float x) noexcept DSPLAB_NONBLOCKING {
     // Mystran pivotal secant gains t(v) = tanh(v) / v
     const float t0 = tanhSecant(x - k_ * s4_);
     const float t1 = tanhSecant(s1_);

@@ -3,11 +3,23 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import struct
 import sys
 import tempfile
+import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dsplab_py import ParamId, PolySynthEngine, RenderEngine, load_preset
+from dsplab_py import (
+    GainStage,
+    MidSideWidthStage,
+    ParamId,
+    PolySynthEngine,
+    ProcessorChain,
+    RenderEngine,
+    SoftClipStage,
+    StreamingWavWriter,
+    load_preset,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PRESETS_DIR = REPO_ROOT / "presets"
@@ -215,10 +227,219 @@ def test_preset_loading() -> int:
     return 0
 
 
+def test_processor_chain_and_properties() -> tuple[float, float]:
+    """(d) Typed PolySynthEngine property setters and ProcessorChain stages."""
+    # Unit-verify stage DSP behavior on deterministic stereo buffers
+    dry_l = [0.6, -0.4, 0.2, -0.8]
+    dry_r = [0.2, 0.4, -0.2, 0.0]
+
+    # GainStage (+6.0206 dB ~= 2.0x)
+    g_l, g_r = GainStage(6.020599913279624).process(
+        *ProcessorChain().process_buffers(dry_l, dry_r)
+    )
+    assert abs(g_l[0] - 1.2) < 1e-4 and abs(g_r[0] - 0.4) < 1e-4
+
+    # SoftClipStage bounds output strictly within (-1, 1)
+    c_l, c_r = SoftClipStage(drive=3.0).process(g_l, g_r)
+    c_peak, _ = _check_finite_and_stats(c_l, c_r)
+    assert c_peak < 1.0, f"SoftClipStage exceeded unit bound: {c_peak}"
+
+    # MidSideWidthStage: width=0 collapses to mono, width=1 is identity, width=2 widens side
+    mono_l, mono_r = MidSideWidthStage(0.0).process(
+        *ProcessorChain().process_buffers(dry_l, dry_r)
+    )
+    for l, r in zip(mono_l, mono_r):
+        assert abs(l - r) < 1e-6, f"width=0 did not collapse to mono: ({l}, {r})"
+
+    id_l, id_r = MidSideWidthStage(1.0).process(
+        *ProcessorChain().process_buffers(dry_l, dry_r)
+    )
+    for a, b, c, d in zip(dry_l, id_l, dry_r, id_r):
+        assert abs(a - b) < 1e-6 and abs(c - d) < 1e-6
+
+    wide_l, wide_r = MidSideWidthStage(1.8).process(
+        *ProcessorChain().process_buffers(dry_l, dry_r)
+    )
+    dry_side = max(abs(l - r) for l, r in zip(dry_l, dry_r))
+    wide_side = max(abs(l - r) for l, r in zip(wide_l, wide_r))
+    assert wide_side > dry_side * 1.5, f"Expected widened side energy: {wide_side} vs {dry_side}"
+
+    # End-to-end ProcessorChain with PolySynthEngine + typed property setters
+    with PolySynthEngine(sample_rate=48_000.0, backend="rust") as synth:
+        synth.cutoff_hz = 1200.0
+        synth.resonance_q = 1.4
+        synth.drive = 1.8
+        synth.filter_type = "svf"
+        synth.unison_voices = 1
+        synth.unison_detune_cents = 10.0
+        synth.master_gain = 0.6
+
+        assert abs(synth.cutoff_hz - 1200.0) < 1e-6
+        assert abs(synth.resonance_q - 1.4) < 1e-6
+        assert abs(synth.drive - 1.8) < 1e-6
+        assert synth.filter_type == 0
+        assert synth.unison_voices == 1
+        assert abs(synth.unison_detune_cents - 10.0) < 1e-6
+        assert abs(synth.master_gain - 0.6) < 1e-6
+
+        synth.note_on(48, 0.85)
+        synth.note_on(55, 0.8)
+
+        chain = ProcessorChain(
+            synth,
+            [
+                GainStage(gain_db=3.0),
+                SoftClipStage(drive=1.6),
+                MidSideWidthStage(width=1.25),
+            ],
+        )
+        assert len(chain) == 3
+        out_l, out_r = chain.process(2048)
+
+    peak, rms = _check_finite_and_stats(out_l, out_r)
+    assert rms > 0.01, f"Expected audible ProcessorChain output, got rms={rms:.4f}"
+    assert peak < 2.0, f"ProcessorChain peak exceeded bound: {peak:.4f}"
+    return peak, rms
+
+
+def test_streaming_wav_writer() -> tuple[int, int]:
+    """(e) O(1)-memory StreamingWavWriter RIFF/WAVE header, chunked streaming, and exact size."""
+    sr = 48_000
+    block_sizes = [256, 512, 333, 512, 127]
+    expected_frames = sum(block_sizes)
+    expected_data_bytes = expected_frames * 4  # 2 channels * 2 bytes (16-bit PCM)
+    expected_file_size = 44 + expected_data_bytes
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_path = Path(tmp) / "stream_out.wav"
+        with PolySynthEngine(sample_rate=float(sr), backend="rust") as synth:
+            synth.cutoff_hz = 1800.0
+            synth.master_gain = 0.5
+            synth.note_on(60, 0.8)
+            synth.note_on(64, 0.75)
+
+            chain = ProcessorChain(synth, [GainStage(0.0), SoftClipStage(1.2)])
+            with StreamingWavWriter(wav_path, sr) as writer:
+                for bs in block_sizes:
+                    l_blk, r_blk = chain.process(bs)
+                    written = writer.write_block(l_blk, r_blk)
+                    assert written == bs
+                assert writer.frames_written == expected_frames
+
+        raw = wav_path.read_bytes()
+        assert len(raw) == expected_file_size, (
+            f"WAV file size mismatch: got {len(raw)}, expected {expected_file_size}"
+        )
+
+        # Verify raw RIFF/WAVE/fmt /data header fields
+        (
+            riff_id,
+            riff_size,
+            wave_id,
+            fmt_id,
+            fmt_size,
+            audio_fmt,
+            num_ch,
+            wav_sr,
+            byte_rate,
+            block_align,
+            bits_per_sample,
+            data_id,
+            data_size,
+        ) = struct.unpack("<4sI4s4sIHHIIHH4sI", raw[:44])
+
+        assert riff_id == b"RIFF"
+        assert riff_size == 36 + expected_data_bytes
+        assert wave_id == b"WAVE"
+        assert fmt_id == b"fmt "
+        assert fmt_size == 16
+        assert audio_fmt == 1
+        assert num_ch == 2
+        assert wav_sr == sr
+        assert byte_rate == sr * 4
+        assert block_align == 4
+        assert bits_per_sample == 16
+        assert data_id == b"data"
+        assert data_size == expected_data_bytes
+
+        # Cross-check with Python stdlib wave reader
+        with wave.open(str(wav_path), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == sr
+            assert wf.getnframes() == expected_frames
+            frames_bytes = wf.readframes(expected_frames)
+            assert len(frames_bytes) == expected_data_bytes
+
+        # Also verify ProcessorChain.render_to_wav() convenience helper
+        wav_path_2 = Path(tmp) / "chain_render.wav"
+        with PolySynthEngine(sample_rate=float(sr), backend="rust") as synth2:
+            synth2.note_on(60, 0.75)
+            chain2 = ProcessorChain(synth2, [GainStage(-3.0), MidSideWidthStage(1.2)])
+            n_written = chain2.render_to_wav(wav_path_2, num_frames=1024, block_size=256)
+            assert n_written == 1024
+            assert wav_path_2.stat().st_size == 44 + 1024 * 4
+
+    return expected_frames, expected_file_size
+
+
+def test_unison_stereo_rendering_both_backends() -> dict[str, float]:
+    """(f) 5-voice stereo unison rendering on both rust and cpp backends."""
+    sr = 48_000.0
+    frames = 4096
+    spreads: dict[str, float] = {}
+
+    for backend in ("rust", "cpp"):
+        # Verify 1-voice unison stays mono-centered when delay is disabled
+        with PolySynthEngine(sample_rate=sr, backend=backend) as mono_synth:
+            mono_synth.set_param(ParamId.WAVEFORM, 1.0)
+            mono_synth.set_param(ParamId.DELAY_MIX, 0.0)
+            mono_synth.cutoff_hz = 2400.0
+            mono_synth.unison_voices = 1
+            mono_synth.unison_detune_cents = 18.0
+            mono_synth.master_gain = 0.5
+            mono_synth.note_on(57, 0.8)
+            ml, mr = mono_synth.process(frames)
+            mono_diff = max(abs(l - r) for l, r in zip(ml, mr))
+            assert mono_diff < 1e-5, (
+                f"Expected mono-centered 1-voice unison on {backend}, got max|L-R|={mono_diff:.3e}"
+            )
+
+        # Verify 5-voice unison produces audible, finite, true stereo width
+        with PolySynthEngine(sample_rate=sr, backend=backend) as synth:
+            synth.set_param(ParamId.WAVEFORM, 1.0)
+            synth.set_param(ParamId.DELAY_MIX, 0.0)
+            synth.cutoff_hz = 2400.0
+            synth.resonance_q = 1.1
+            synth.drive = 1.3
+            synth.unison_voices = 5
+            synth.unison_detune_cents = 18.0
+            synth.master_gain = 0.5
+            synth.note_on(48, 0.8)
+            synth.note_on(55, 0.75)
+
+            out_l, out_r = synth.process(frames)
+            peak, rms = _check_finite_and_stats(out_l, out_r)
+            assert rms > 0.01, f"5-voice unison on {backend} produced silence: rms={rms:.4f}"
+            assert peak < 4.0, f"5-voice unison on {backend} exceeded peak bound: peak={peak:.4f}"
+
+            stereo_spread = max(abs(l - r) for l, r in zip(out_l, out_r))
+            assert stereo_spread > 1e-3, (
+                f"Expected true stereo spread for 5-voice unison on {backend}, "
+                f"got max|L-R|={stereo_spread:.3e}"
+            )
+            spreads[backend] = stereo_spread
+
+    return spreads
+
+
 def main() -> None:
     sweep_diff = test_cpp_vs_rust_automated_cutoff_sweep_parity()
     peak, rms = test_render_engine_timed_chord_and_bounds()
     preset_count = test_preset_loading()
+    chain_peak, chain_rms = test_processor_chain_and_properties()
+    wav_frames, wav_bytes = test_streaming_wav_writer()
+    unison_spreads = test_unison_stereo_rendering_both_backends()
 
     print("[PASS] Python DSP quality & cross-backend regression suite passed.")
     print(f"       (a) Automated cutoff/drive/Q sweep C++ vs Rust max diff = {sweep_diff:.2e}")
@@ -227,6 +448,12 @@ def main() -> None:
         print(f"       (c) Verified {preset_count} factory presets in presets/*.json across C++ & Rust")
     else:
         print("       (c) Verified load_preset() via synthetic preset (presets/*.json not yet present)")
+    print(f"       (d) ProcessorChain & typed properties verified (peak={chain_peak:.3f}, rms={chain_rms:.3f})")
+    print(f"       (e) StreamingWavWriter verified ({wav_frames} frames, {wav_bytes} bytes, RIFF/WAVE OK)")
+    print(
+        f"       (f) 5-voice stereo unison verified (max|L-R|: rust={unison_spreads['rust']:.3f}, "
+        f"cpp={unison_spreads['cpp']:.3f})"
+    )
 
 
 if __name__ == "__main__":

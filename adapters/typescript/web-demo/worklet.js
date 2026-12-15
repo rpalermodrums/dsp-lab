@@ -13,6 +13,9 @@ if (typeof globalThis.TextDecoder === "undefined") {
 
 import { initSync, WasmPolySynth, wasm_memory } from "./pkg-web/dsp_wasm.js";
 
+const SAB_RING_LEN = 1024;
+const SAB_RING_MASK = SAB_RING_LEN - 1;
+
 class DspLabWorkletProcessor extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     return [
@@ -53,7 +56,15 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
     this.lastParamGain = 0.35;
     this.lastParamDrive = 1.5;
 
+    this.sabRing = null;
+    this.sabWriteIdx = null;
+    this.sabPos = 0;
+
     const opts = options?.processorOptions || {};
+    if (opts.sabScope && opts.sabScope.byteLength >= (SAB_RING_LEN + 1) * 4) {
+      this.sabRing = new Float32Array(opts.sabScope, 0, SAB_RING_LEN);
+      this.sabWriteIdx = new Int32Array(opts.sabScope, SAB_RING_LEN * 4, 1);
+    }
     if (opts.wasmBytes) {
       initSync({ module: opts.wasmBytes });
       this.memory = wasm_memory();
@@ -69,6 +80,7 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
         case "noteOff": this.synth.note_off(m.note); break;
         case "reset": this.synth.reset(); break;
         case "waveform": this.synth.set_waveform(m.value); break;
+        case "unison": this.synth.set_unison?.(m.voices, m.detuneCents); break;
         case "filterType": this.synth.set_filter_type?.(m.value); break;
         case "cutoff": this.synth.set_cutoff(m.value); break;
         case "resonance": this.synth.set_resonance(m.value); break;
@@ -124,6 +136,19 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
     out[0].set(this.viewL.subarray(0, n));
     if (out.length > 1) {
       out[1].set(this.viewR.subarray(0, n));
+    }
+
+    if (this.sabRing && this.sabWriteIdx) {
+      const ring = this.sabRing;
+      const vL = this.viewL;
+      const vR = this.viewR;
+      let pos = this.sabPos;
+      for (let i = 0; i < n; i++) {
+        ring[pos] = 0.5 * (vL[i] + vR[i]);
+        pos = (pos + 1) & SAB_RING_MASK;
+      }
+      this.sabPos = pos;
+      Atomics.store(this.sabWriteIdx, 0, pos);
     }
     return true;
   }

@@ -2,12 +2,14 @@ use crate::adsr::AdsrEnvelope;
 use crate::delay::FractionalDelayLine;
 use crate::ladder_filter::LadderFilter;
 use crate::lfo::SineLfo;
-use crate::oscillator::{PolyBlepOscillator, Waveform};
+use crate::oscillator::Waveform;
 use crate::saturator::OversampledSaturator;
 use crate::smoother::OnePoleSmoother;
 use crate::svf::{SvfMode, TptSvf};
+use crate::unison_osc::UnisonOscillator;
 
 pub const MAX_VOICES: usize = 8;
+pub const PROCESS_CHUNK_SIZE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -43,6 +45,8 @@ pub struct SynthParams {
     pub delay_feedback: f32,
     pub delay_mix: f32,
     pub master_gain: f32,
+    pub unison_voices: u8,
+    pub unison_detune_cents: f32,
 }
 
 impl Default for SynthParams {
@@ -64,15 +68,19 @@ impl Default for SynthParams {
             delay_feedback: 0.35,
             delay_mix: 0.25,
             master_gain: 0.35,
+            unison_voices: 1,
+            unison_detune_cents: 12.0,
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 struct Voice {
-    osc: PolyBlepOscillator,
-    filter: TptSvf,
-    ladder: LadderFilter,
+    osc: UnisonOscillator,
+    filter_l: TptSvf,
+    filter_r: TptSvf,
+    ladder_l: LadderFilter,
+    ladder_r: LadderFilter,
     env: AdsrEnvelope,
     midi_note: i32,
     velocity: f32,
@@ -86,7 +94,8 @@ pub struct PolySynth {
     voices: [Voice; MAX_VOICES],
     note_counter: u64,
     lfo: SineLfo,
-    saturator: OversampledSaturator,
+    saturator_l: OversampledSaturator,
+    saturator_r: OversampledSaturator,
     delay_l: FractionalDelayLine,
     delay_r: FractionalDelayLine,
     cutoff_smoother: OnePoleSmoother,
@@ -113,7 +122,8 @@ impl PolySynth {
             voices: std::array::from_fn(|_| Voice::default()),
             note_counter: 0,
             lfo: SineLfo::default(),
-            saturator: OversampledSaturator::default(),
+            saturator_l: OversampledSaturator::default(),
+            saturator_r: OversampledSaturator::default(),
             delay_l: FractionalDelayLine::default(),
             delay_r: FractionalDelayLine::default(),
             cutoff_smoother: OnePoleSmoother::default(),
@@ -131,16 +141,20 @@ impl PolySynth {
         self.sample_rate = if sample_rate > 0.0 { sample_rate } else { 48_000.0 };
         for v in &mut self.voices {
             v.osc.prepare(self.sample_rate);
-            v.filter.prepare(self.sample_rate);
-            v.filter.set_mode(SvfMode::Lowpass);
-            v.ladder.prepare(self.sample_rate);
+            v.filter_l.prepare(self.sample_rate);
+            v.filter_l.set_mode(SvfMode::Lowpass);
+            v.filter_r.prepare(self.sample_rate);
+            v.filter_r.set_mode(SvfMode::Lowpass);
+            v.ladder_l.prepare(self.sample_rate);
+            v.ladder_r.prepare(self.sample_rate);
             v.env.prepare(self.sample_rate);
             v.active = false;
             v.midi_note = -1;
             v.age = 0;
         }
         self.lfo.prepare(self.sample_rate);
-        self.saturator.prepare(self.sample_rate);
+        self.saturator_l.prepare(self.sample_rate);
+        self.saturator_r.prepare(self.sample_rate);
         self.delay_l.prepare(self.sample_rate, 2.0);
         self.delay_r.prepare(self.sample_rate, 2.0);
 
@@ -158,15 +172,18 @@ impl PolySynth {
     pub fn reset(&mut self) {
         for v in &mut self.voices {
             v.osc.reset(0.0);
-            v.filter.reset();
-            v.ladder.reset();
+            v.filter_l.reset();
+            v.filter_r.reset();
+            v.ladder_l.reset();
+            v.ladder_r.reset();
             v.env.reset();
             v.active = false;
             v.midi_note = -1;
             v.age = 0;
         }
         self.lfo.reset();
-        self.saturator.reset();
+        self.saturator_l.reset();
+        self.saturator_r.reset();
         self.delay_l.reset();
         self.delay_r.reset();
         self.cutoff_smoother.reset(self.params.cutoff_hz);
@@ -184,7 +201,9 @@ impl PolySynth {
         self.params
     }
 
-    pub fn set_params(&mut self, p: SynthParams) {
+    pub fn set_params(&mut self, mut p: SynthParams) {
+        p.unison_voices = p.unison_voices.clamp(1, 7);
+        p.unison_detune_cents = p.unison_detune_cents.clamp(0.0, 50.0);
         self.params = p;
         self.cutoff_smoother
             .set_target(p.cutoff_hz.clamp(20.0, (self.sample_rate * 0.45) as f32));
@@ -202,6 +221,7 @@ impl PolySynth {
             .set_target(p.delay_mix.clamp(0.0, 1.0));
         for v in &mut self.voices {
             v.osc.set_waveform(p.waveform);
+            v.osc.set_unison(p.unison_voices, p.unison_detune_cents);
             v.env
                 .set_params(p.attack_sec, p.decay_sec, p.sustain_level, p.release_sec);
         }
@@ -250,10 +270,13 @@ impl PolySynth {
         v.age = self.note_counter;
         v.active = true;
         v.osc.set_waveform(self.params.waveform);
+        v.osc.set_unison(self.params.unison_voices, self.params.unison_detune_cents);
         v.osc.set_frequency(freq);
         v.osc.reset(0.0);
-        v.filter.reset();
-        v.ladder.reset();
+        v.filter_l.reset();
+        v.filter_r.reset();
+        v.ladder_l.reset();
+        v.ladder_r.reset();
         v.env.set_params(
             self.params.attack_sec,
             self.params.decay_sec,
@@ -272,10 +295,23 @@ impl PolySynth {
         }
     }
 
+    /// Splits arbitrary host buffers into fixed 64-sample planar chunks (`fundsp` / `nih-plug`
+    /// pattern) for cache-friendly, bounded-stack real-time rendering.
+    pub fn process_chunked(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        let frames = out_l.len().min(out_r.len());
+        let mut offset = 0;
+        while offset < frames {
+            let end = (offset + PROCESS_CHUNK_SIZE).min(frames);
+            self.process(&mut out_l[offset..end], &mut out_r[offset..end]);
+            offset = end;
+        }
+    }
+
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         let frames = out_l.len().min(out_r.len());
         let fb = self.params.delay_feedback.clamp(0.0, 0.92);
         let max_cutoff = (self.sample_rate * 0.45) as f32;
+        let stereo_unison = self.params.unison_voices > 1;
 
         for (l_slot, r_slot) in out_l[..frames].iter_mut().zip(out_r[..frames].iter_mut()) {
             let base_cutoff = self.cutoff_smoother.next();
@@ -287,37 +323,74 @@ impl PolySynth {
             let delay_sec = self.delay_time_smoother.next();
             let mix = self.delay_mix_smoother.next();
 
-            let mut sum = 0.0_f32;
-            for v in &mut self.voices {
-                if !v.env.is_active() {
-                    continue;
-                }
-                let env_val = v.env.next();
-                let raw = v.osc.next() * v.velocity * env_val;
-                let octaves = env_val * env_amt * 4.0 + lfo_mod;
-                let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
-                match self.params.filter_type {
-                    FilterType::SvfLowpass => {
-                        v.filter.set_params(mod_cutoff, q);
-                        sum += v.filter.process_sample(raw);
+            let (dry_l, dry_r) = if !stereo_unison {
+                let mut sum = 0.0_f32;
+                for v in &mut self.voices {
+                    if !v.env.is_active() {
+                        continue;
                     }
-                    FilterType::Ladder24dB => {
-                        let norm_res = ((q - 0.5) / 11.5).clamp(0.0, 1.0);
-                        v.ladder.set_params(mod_cutoff, norm_res);
-                        sum += v.ladder.process_sample(raw);
+                    let env_val = v.env.next();
+                    let (osc_l, _) = v.osc.next_stereo();
+                    let raw = osc_l * v.velocity * env_val;
+                    let octaves = env_val * env_amt * 4.0 + lfo_mod;
+                    let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
+                    match self.params.filter_type {
+                        FilterType::SvfLowpass => {
+                            v.filter_l.set_params(mod_cutoff, q);
+                            sum += v.filter_l.process_sample(raw);
+                        }
+                        FilterType::Ladder24dB => {
+                            let norm_res = ((q - 0.5) / 11.5).clamp(0.0, 1.0);
+                            v.ladder_l.set_params(mod_cutoff, norm_res);
+                            sum += v.ladder_l.process_sample(raw);
+                        }
                     }
                 }
-            }
+                let dry = self.saturator_l.process_sample(sum * 0.45, drive) * gain;
+                (dry, dry)
+            } else {
+                let mut sum_l = 0.0_f32;
+                let mut sum_r = 0.0_f32;
+                for v in &mut self.voices {
+                    if !v.env.is_active() {
+                        continue;
+                    }
+                    let env_val = v.env.next();
+                    let (osc_l, osc_r) = v.osc.next_stereo();
+                    let scale = v.velocity * env_val;
+                    let raw_l = osc_l * scale;
+                    let raw_r = osc_r * scale;
+                    let octaves = env_val * env_amt * 4.0 + lfo_mod;
+                    let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
+                    match self.params.filter_type {
+                        FilterType::SvfLowpass => {
+                            v.filter_l.set_params(mod_cutoff, q);
+                            v.filter_r.set_params(mod_cutoff, q);
+                            sum_l += v.filter_l.process_sample(raw_l);
+                            sum_r += v.filter_r.process_sample(raw_r);
+                        }
+                        FilterType::Ladder24dB => {
+                            let norm_res = ((q - 0.5) / 11.5).clamp(0.0, 1.0);
+                            v.ladder_l.set_params(mod_cutoff, norm_res);
+                            v.ladder_r.set_params(mod_cutoff, norm_res);
+                            sum_l += v.ladder_l.process_sample(raw_l);
+                            sum_r += v.ladder_r.process_sample(raw_r);
+                        }
+                    }
+                }
+                let dl = self.saturator_l.process_sample(sum_l * 0.45, drive) * gain;
+                let dr = self.saturator_r.process_sample(sum_r * 0.45, drive) * gain;
+                (dl, dr)
+            };
 
-            let dry = self.saturator.process_sample(sum * 0.45, drive) * gain;
             let delayed_l = self.delay_l.read_seconds(delay_sec);
             let delayed_r = self.delay_r.read_seconds(delay_sec * 1.125);
 
-            self.delay_l.push(dry + delayed_r * fb);
-            self.delay_r.push(dry + delayed_l * fb);
+            self.delay_l.push(dry_l + delayed_r * fb);
+            self.delay_r.push(dry_r + delayed_l * fb);
 
-            *l_slot = dry * (1.0 - mix) + delayed_l * mix;
-            *r_slot = dry * (1.0 - mix) + delayed_r * mix;
+            *l_slot = dry_l * (1.0 - mix) + delayed_l * mix;
+            *r_slot = dry_r * (1.0 - mix) + delayed_r * mix;
         }
     }
 }
@@ -326,6 +399,7 @@ impl PolySynth {
 mod tests {
     use super::*;
     use crate::offline_ops::zero_phase_filtfilt;
+    use crate::oscillator::PolyBlepOscillator;
 
     #[test]
     fn svf_unit_impulse_dc_gain() {
@@ -467,5 +541,42 @@ mod tests {
                 acc.max(x.abs())
             });
         assert!(peak > 0.01, "expected audible output in Ladder24dB mode, peak={peak}");
+    }
+
+    #[test]
+    fn process_chunked_matches_process_exactly() {
+        let mut s1 = PolySynth::new();
+        let mut s2 = PolySynth::new();
+        s1.prepare(48_000.0, 512);
+        s2.prepare(48_000.0, 512);
+        let mut p = s1.params();
+        p.unison_voices = 5;
+        p.unison_detune_cents = 15.0;
+        p.delay_mix = 0.0;
+        s1.set_params(p);
+        s2.set_params(p);
+        s1.note_on(60, 0.85);
+        s2.note_on(60, 0.85);
+
+        let n = 1000; // non-multiple of 64
+        let mut l1 = vec![0.0_f32; n];
+        let mut r1 = vec![0.0_f32; n];
+        let mut l2 = vec![0.0_f32; n];
+        let mut r2 = vec![0.0_f32; n];
+
+        s1.process(&mut l1, &mut r1);
+        s2.process_chunked(&mut l2, &mut r2);
+
+        let mut stereo_diff = 0.0_f64;
+        for i in 0..n {
+            assert_eq!(l1[i].to_bits(), l2[i].to_bits());
+            assert_eq!(r1[i].to_bits(), r2[i].to_bits());
+            let d = (l1[i] - r1[i]) as f64;
+            stereo_diff += d * d;
+        }
+        assert!(
+            stereo_diff > 0.01,
+            "expected true stereo width with 5-voice unison and delay_mix=0, stereo_diff={stereo_diff}"
+        );
     }
 }

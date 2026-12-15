@@ -42,3 +42,20 @@ target_link_libraries(DspLabSynth PRIVATE
   juce::juce_recommended_lto_flags
   juce::juce_recommended_warning_flags
 )
+
+option(DSP_LAB_ENABLE_CLAP "Build CLAP via clap-juce-extensions" OFF)
+
+if(DSP_LAB_ENABLE_CLAP)
+  FetchContent_Declare(
+    clap_juce_extensions
+    GIT_REPOSITORY https://github.com/free-audio/clap-juce-extensions.git
+    GIT_TAG main
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(clap_juce_extensions)
+
+  clap_juce_extensions_plugin(TARGET DspLabSynth
+    CLAP_ID "com.dsplab.synth"
+    CLAP_FEATURES instrument synthesizer stereo
+  )
+endif()

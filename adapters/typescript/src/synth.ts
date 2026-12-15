@@ -11,6 +11,8 @@ export interface WasmPolySynthInstance {
   note_on(midiNote: number, velocity: number): void;
   note_off(midiNote: number): void;
   set_waveform(wf: number): void;
+  set_filter_type?(filterType: number): void;
+  set_unison?(voices: number, detuneCents: number): void;
   set_cutoff(hz: number): void;
   set_resonance(q: number): void;
   set_drive(drive: number): void;
@@ -60,6 +62,14 @@ export class DspLabWasmSynth {
   setWaveform(wf: WaveformName): void {
     const map: Record<WaveformName, number> = { sine: 0, saw: 1, square: 2 };
     this.synth.set_waveform(map[wf]);
+  }
+
+  setUnison(voices: number, detuneCents: number): void {
+    this.synth.set_unison?.(voices, detuneCents);
+  }
+
+  setFilterType(type: number): void {
+    this.synth.set_filter_type?.(type);
   }
 
   setCutoff(hz: number): void {

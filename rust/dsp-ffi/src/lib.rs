@@ -63,6 +63,8 @@ pub unsafe extern "C" fn dsplab_synth_set_param(synth: *mut DspLabSynth, param: 
             13 => p.lfo_depth = value,
             14 => p.drive = value,
             15 => p.filter_type = FilterType::from(value as u8),
+            16 => p.unison_voices = (value.round() as i32).clamp(1, 7) as u8,
+            17 => p.unison_detune_cents = value.clamp(0.0, 50.0),
             _ => {}
         }
         s.inner.set_params(p);

@@ -12,9 +12,11 @@
 #include "dsplab/lfo.hpp"
 #include "dsplab/mod_matrix.hpp"
 #include "dsplab/oscillator.hpp"
+#include "dsplab/rt_attributes.hpp"
 #include "dsplab/saturator.hpp"
 #include "dsplab/smoother.hpp"
 #include "dsplab/svf.hpp"
+#include "dsplab/unison_osc.hpp"
 
 namespace dsplab {
 
@@ -40,6 +42,8 @@ struct SynthParams {
   float delayMix = 0.25f;
   float masterGain = 0.35f;
   FilterType filterType = FilterType::SvfLowpass;
+  int unisonVoices = 1;            // 1 .. 7 (default 1 preserves mono-osc parity)
+  float unisonDetuneCents = 12.0f; // 0.0 .. 50.0 cents
 };
 
 /// 8-voice polyphonic subtractive synth:
@@ -54,9 +58,12 @@ public:
 
     for (auto& v : voices_) {
       v.osc.prepare(sampleRate_);
-      v.filter.prepare(sampleRate_);
-      v.filter.setMode(SvfMode::Lowpass);
-      v.ladderFilter.prepare(sampleRate_);
+      v.filterL.prepare(sampleRate_);
+      v.filterL.setMode(SvfMode::Lowpass);
+      v.filterR.prepare(sampleRate_);
+      v.filterR.setMode(SvfMode::Lowpass);
+      v.ladderFilterL.prepare(sampleRate_);
+      v.ladderFilterR.prepare(sampleRate_);
       v.env.prepare(sampleRate_);
       v.active = false;
       v.midiNote = -1;
@@ -64,7 +71,8 @@ public:
     }
 
     lfo_.prepare(sampleRate_);
-    saturator_.prepare(sampleRate_);
+    saturatorL_.prepare(sampleRate_);
+    saturatorR_.prepare(sampleRate_);
     delayL_.prepare(sampleRate_, 2.0f);
     delayR_.prepare(sampleRate_, 2.0f);
 
@@ -83,15 +91,18 @@ public:
   void reset() noexcept {
     for (auto& v : voices_) {
       v.osc.reset();
-      v.filter.reset();
-      v.ladderFilter.reset();
+      v.filterL.reset();
+      v.filterR.reset();
+      v.ladderFilterL.reset();
+      v.ladderFilterR.reset();
       v.env.reset();
       v.active = false;
       v.midiNote = -1;
       v.age = 0;
     }
     lfo_.reset();
-    saturator_.reset();
+    saturatorL_.reset();
+    saturatorR_.reset();
     delayL_.reset();
     delayR_.reset();
     cutoffSmoother_.reset(params_.cutoffHz);
@@ -107,6 +118,8 @@ public:
 
   void setParams(const SynthParams& p) noexcept {
     params_ = p;
+    params_.unisonVoices = std::clamp(p.unisonVoices, 1, UnisonOscillator::kMaxUnisonVoices);
+    params_.unisonDetuneCents = std::clamp(p.unisonDetuneCents, 0.0f, 50.0f);
     cutoffSmoother_.setTarget(std::clamp(p.cutoffHz, 20.0f, static_cast<float>(sampleRate_ * 0.45)));
     qSmoother_.setTarget(std::clamp(p.resonanceQ, 0.5f, 12.0f));
     envAmtSmoother_.setTarget(std::clamp(p.filterEnvAmount, -1.0f, 1.0f));
@@ -117,7 +130,8 @@ public:
     delayTimeSmoother_.setTarget(std::clamp(p.delayTimeSec, 0.01f, 1.5f));
     delayMixSmoother_.setTarget(std::clamp(p.delayMix, 0.0f, 1.0f));
     for (auto& v : voices_) {
-      v.osc.setWaveform(p.waveform);
+      v.osc.setWaveform(params_.waveform);
+      v.osc.setUnison(params_.unisonVoices, params_.unisonDetuneCents);
       v.env.setParams(p.attackSec, p.decaySec, p.sustainLevel, p.releaseSec);
     }
   }
@@ -170,10 +184,13 @@ public:
     chosen->age = ++noteCounter_;
     chosen->active = true;
     chosen->osc.setWaveform(params_.waveform);
+    chosen->osc.setUnison(params_.unisonVoices, params_.unisonDetuneCents);
     chosen->osc.setFrequency(freq);
     chosen->osc.reset(0.0);
-    chosen->filter.reset();
-    chosen->ladderFilter.reset();
+    chosen->filterL.reset();
+    chosen->filterR.reset();
+    chosen->ladderFilterL.reset();
+    chosen->ladderFilterR.reset();
     chosen->env.setParams(params_.attackSec, params_.decaySec, params_.sustainLevel, params_.releaseSec);
     chosen->env.noteOn();
   }
@@ -188,7 +205,7 @@ public:
   }
 
   /// Renders stereo non-interleaved output into outL and outR (overwrites buffers).
-  void process(float* outL, float* outR, size_t numFrames) noexcept {
+  void process(float* outL, float* outR, size_t numFrames) noexcept DSPLAB_NONBLOCKING {
     const float fb = std::clamp(params_.delayFeedback, 0.0f, 0.92f);
     const float maxCutoff = static_cast<float>(sampleRate_ * 0.45);
 
@@ -202,45 +219,56 @@ public:
       const float delaySec = delayTimeSmoother_.next();
       const float mix = delayMixSmoother_.next();
 
-      float sum = 0.0f;
+      float sumL = 0.0f;
+      float sumR = 0.0f;
       for (auto& v : voices_) {
         if (!v.env.isActive()) continue;
         const float envVal = v.env.next();
-        const float raw = v.osc.next() * v.velocity * envVal;
+        const StereoSample oscSample = v.osc.next();
+        const float amp = v.velocity * envVal;
+        const float rawL = oscSample.left * amp;
+        const float rawR = oscSample.right * amp;
 
         // Exponential octave modulation (Env + LFO) -> musical pitch-proportional sweeps
         const float octaves = envVal * envAmt * 4.0f + lfoMod;
         const float modCutoff = std::clamp(baseCutoff * std::exp2(octaves), 20.0f, maxCutoff);
         if (params_.filterType == FilterType::Ladder24dB) {
           const float ladderRes = std::clamp((q - 0.5f) / 11.5f, 0.0f, 1.0f);
-          v.ladderFilter.setParams(modCutoff, ladderRes);
-          sum += v.ladderFilter.processSample(raw);
+          v.ladderFilterL.setParams(modCutoff, ladderRes);
+          v.ladderFilterR.setParams(modCutoff, ladderRes);
+          sumL += v.ladderFilterL.processSample(rawL);
+          sumR += v.ladderFilterR.processSample(rawR);
         } else {
-          v.filter.setParams(modCutoff, q);
-          sum += v.filter.processSample(raw);
+          v.filterL.setParams(modCutoff, q);
+          v.filterR.setParams(modCutoff, q);
+          sumL += v.filterL.processSample(rawL);
+          sumR += v.filterR.processSample(rawR);
         }
       }
 
-      // 2x oversampled soft saturation + master gain
-      const float dry = saturator_.processSample(sum * 0.45f, drive) * gain;
+      // 2x oversampled soft saturation + master gain (per-channel to preserve unison stereo width)
+      const float dryL = saturatorL_.processSample(sumL * 0.45f, drive) * gain;
+      const float dryR = saturatorR_.processSample(sumR * 0.45f, drive) * gain;
 
       // Stereo delay with slight R-channel offset for natural width
       const float delayedL = delayL_.readSeconds(delaySec);
       const float delayedR = delayR_.readSeconds(delaySec * 1.125f);
 
-      delayL_.push(dry + delayedR * fb);
-      delayR_.push(dry + delayedL * fb);
+      delayL_.push(dryL + delayedR * fb);
+      delayR_.push(dryR + delayedL * fb);
 
-      outL[i] = dry * (1.0f - mix) + delayedL * mix;
-      outR[i] = dry * (1.0f - mix) + delayedR * mix;
+      outL[i] = dryL * (1.0f - mix) + delayedL * mix;
+      outR[i] = dryR * (1.0f - mix) + delayedR * mix;
     }
   }
 
 private:
   struct Voice {
-    PolyBlepOscillator osc;
-    TptSvf filter;
-    LadderFilter ladderFilter;
+    UnisonOscillator osc;
+    TptSvf filterL;
+    TptSvf filterR;
+    LadderFilter ladderFilterL;
+    LadderFilter ladderFilterR;
     AdsrEnvelope env;
     int midiNote = -1;
     float velocity = 0.0f;
@@ -254,7 +282,8 @@ private:
   uint64_t noteCounter_ = 0;
 
   SineLfo lfo_;
-  OversampledSaturator saturator_;
+  OversampledSaturator saturatorL_;
+  OversampledSaturator saturatorR_;
   FractionalDelayLine delayL_;
   FractionalDelayLine delayR_;
 

@@ -79,6 +79,13 @@
     .key.active { background: var(--teal); color: #042f2e; }
     .chords { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .status { font-family: ui-monospace, monospace; font-size: 12px; color: var(--teal); }
+    .scope-badge {
+      font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700;
+      padding: 4px 8px; border-radius: 999px; border: 1px solid var(--border);
+      background: #1e2430; color: var(--muted);
+    }
+    .scope-badge.sab { border-color: var(--teal); color: var(--teal); background: rgba(45, 212, 191, 0.12); }
+    .scope-badge.analyser { border-color: var(--amber); color: var(--amber); background: rgba(245, 158, 11, 0.12); }
     .midi-status { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
     .midi-status.connected { color: var(--amber); }
   </style>
@@ -91,6 +98,7 @@
         <div class="sub">8-Voice PolyBLEP · TPT SVF &amp; ZDF Ladder 24dB · 2x Oversampled Drive · 512-pt STFT Spectral FX</div>
       </div>
       <div style="display:flex; align-items:center; flex-wrap:wrap; gap:10px;">
+        <span id="scope-badge" class="scope-badge analyser">AnalyserNode</span>
         <span id="status" class="status">Idle — click Start Audio</span>
         <button id="btn-start" class="btn">▶ Start Audio</button>
       </div>
@@ -129,6 +137,14 @@
             <option value="1" selected>PolyBLEP Saw</option>
             <option value="2">PolyBLEP Square</option>
           </select>
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Unison Voices</span><span class="ctrl-val" id="v-unisonVoices">1 voice</span></div>
+          <input id="p-unisonVoices" type="range" min="1" max="7" step="1" value="1" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Unison Detune</span><span class="ctrl-val" id="v-unisonDetune">12 cents</span></div>
+          <input id="p-unisonDetune" type="range" min="0" max="50" step="1" value="12" />
         </div>
         <div class="ctrl">
           <div class="ctrl-top"><span>2x Oversampled Drive</span><span class="ctrl-val" id="v-drive">1.5x</span></div>
@@ -215,11 +231,28 @@
   </div>
 
   <script type="module">
+    const SAB_RING_LEN = 1024;
+    const SAB_RING_MASK = SAB_RING_LEN - 1;
+
     let audioCtx = null;
     let workletNode = null;
     let analyser = null;
     let midiAccess = null;
+    let sabScope = null;
+    let sabRing = null;
+    let sabWriteIdx = null;
+    let timeDataBuf = null;
+    let freqDataBuf = null;
     const heldKeys = new Set();
+
+    const scopeBadgeEl = document.getElementById("scope-badge");
+    function updateScopeBadge(isSab) {
+      if (!scopeBadgeEl) return;
+      scopeBadgeEl.textContent = isSab ? "SAB Lock-Free" : "AnalyserNode";
+      scopeBadgeEl.classList.toggle("sab", isSab);
+      scopeBadgeEl.classList.toggle("analyser", !isSab);
+    }
+    updateScopeBadge(Boolean(window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined"));
 
     // Built-in factory presets matching presets/*.json (dsplab.preset/v1)
     const FACTORY_PRESETS = {
@@ -228,6 +261,8 @@
         name: "Warm Pad",
         params: {
           waveform: 1,
+          unison_voices: 3,
+          unison_detune_cents: 14,
           filter_type: 0,
           cutoff_hz: 1150,
           resonance_q: 1.2,
@@ -247,6 +282,8 @@
         name: "Acid Lead",
         params: {
           waveform: 2,
+          unison_voices: 1,
+          unison_detune_cents: 0,
           filter_type: 1,
           cutoff_hz: 520,
           resonance_q: 5.8,
@@ -266,6 +303,8 @@
         name: "Glass Freeze",
         params: {
           waveform: 0,
+          unison_voices: 2,
+          unison_detune_cents: 8,
           filter_type: 0,
           cutoff_hz: 4800,
           resonance_q: 2.4,
@@ -285,6 +324,8 @@
         name: "Detuned Brass",
         params: {
           waveform: 1,
+          unison_voices: 5,
+          unison_detune_cents: 18,
           filter_type: 1,
           cutoff_hz: 900,
           resonance_q: 2.1,
@@ -343,15 +384,29 @@
       const wasmBytes = await (await fetch("./pkg-web/dsp_wasm_bg.wasm")).arrayBuffer();
       await audioCtx.audioWorklet.addModule("./worklet.js");
 
+      const useSab = Boolean(window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined");
+      if (useSab) {
+        sabScope = new SharedArrayBuffer((SAB_RING_LEN + 1) * 4);
+        sabRing = new Float32Array(sabScope, 0, SAB_RING_LEN);
+        sabWriteIdx = new Int32Array(sabScope, SAB_RING_LEN * 4, 1);
+      } else {
+        sabScope = null;
+        sabRing = null;
+        sabWriteIdx = null;
+      }
+      updateScopeBadge(useSab);
+
       workletNode = new AudioWorkletNode(audioCtx, "dsplab-synth-processor", {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [2],
-        processorOptions: { wasmBytes, sampleRate: audioCtx.sampleRate },
+        processorOptions: { wasmBytes, sampleRate: audioCtx.sampleRate, sabScope },
       });
 
       analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 1024;
+      analyser.fftSize = SAB_RING_LEN;
+      timeDataBuf = new Float32Array(SAB_RING_LEN);
+      freqDataBuf = new Uint8Array(analyser.frequencyBinCount);
       workletNode.connect(analyser);
       analyser.connect(audioCtx.destination);
 
@@ -363,7 +418,16 @@
 
     document.getElementById("btn-start").addEventListener("click", startAudio);
 
+    function postUnison() {
+      const voices = Number(document.getElementById("p-unisonVoices").value);
+      const detuneCents = Number(document.getElementById("p-unisonDetune").value);
+      post({ type: "unison", voices, detuneCents });
+    }
+
     function updateAllLabels() {
+      const uv = Number(document.getElementById("p-unisonVoices").value);
+      document.getElementById("v-unisonVoices").textContent = `${uv} ${uv === 1 ? "voice" : "voices"}`;
+      document.getElementById("v-unisonDetune").textContent = `${Math.round(Number(document.getElementById("p-unisonDetune").value))} cents`;
       document.getElementById("v-drive").textContent = Number(document.getElementById("p-drive").value).toFixed(1) + "x";
       document.getElementById("v-delayMix").textContent = Math.round(Number(document.getElementById("p-delayMix").value) * 100) + "%";
       document.getElementById("v-gain").textContent = Math.round(Number(document.getElementById("p-gain").value) * 100) + "%";
@@ -379,6 +443,7 @@
 
     function syncAllParams() {
       post({ type: "waveform", value: Number(document.getElementById("p-waveform").value) });
+      postUnison();
       post({ type: "filterType", value: Number(document.getElementById("p-filterType").value) });
       setAudioParamOrPost("drive", Number(document.getElementById("p-drive").value));
       post({ type: "delayMix", value: Number(document.getElementById("p-delayMix").value) });
@@ -406,6 +471,16 @@
       });
     };
     bind("p-waveform", "waveform");
+    document.getElementById("p-unisonVoices").addEventListener("input", () => {
+      const uv = Number(document.getElementById("p-unisonVoices").value);
+      document.getElementById("v-unisonVoices").textContent = `${uv} ${uv === 1 ? "voice" : "voices"}`;
+      postUnison();
+    });
+    document.getElementById("p-unisonDetune").addEventListener("input", () => {
+      const ud = Math.round(Number(document.getElementById("p-unisonDetune").value));
+      document.getElementById("v-unisonDetune").textContent = `${ud} cents`;
+      postUnison();
+    });
     bind("p-filterType", "filterType");
     bind("p-drive", "drive", v => (document.getElementById("v-drive").textContent = v.toFixed(1) + "x"), true);
     bind("p-delayMix", "delayMix", v => (document.getElementById("v-delayMix").textContent = Math.round(v * 100) + "%"));
@@ -431,6 +506,8 @@
         name: "Custom Patch",
         params: {
           waveform: Number(document.getElementById("p-waveform").value),
+          unison_voices: Number(document.getElementById("p-unisonVoices").value),
+          unison_detune_cents: Number(document.getElementById("p-unisonDetune").value),
           filter_type: Number(document.getElementById("p-filterType").value),
           cutoff_hz: Number(document.getElementById("p-cutoff").value),
           resonance_q: Number(document.getElementById("p-resonance").value),
@@ -456,6 +533,8 @@
         if (el) el.value = String(val);
       };
       setVal("p-waveform", p.waveform);
+      setVal("p-unisonVoices", p.unison_voices ?? 1);
+      setVal("p-unisonDetune", p.unison_detune_cents ?? 12);
       setVal("p-filterType", p.filter_type ?? 0);
       setVal("p-cutoff", p.cutoff_hz);
       setVal("p-resonance", p.resonance_q);
@@ -661,9 +740,17 @@
 
     function drawScopes() {
       if (!analyser) return;
-      const timeData = new Float32Array(analyser.fftSize);
-      const freqData = new Uint8Array(analyser.frequencyBinCount);
-      analyser.getFloatTimeDomainData(timeData);
+      const timeData = timeDataBuf || new Float32Array(SAB_RING_LEN);
+      const freqData = freqDataBuf || new Uint8Array(analyser.frequencyBinCount);
+
+      if (sabRing && sabWriteIdx) {
+        const writePos = Atomics.load(sabWriteIdx, 0) & SAB_RING_MASK;
+        for (let i = 0; i < SAB_RING_LEN; i++) {
+          timeData[i] = sabRing[(writePos + i) & SAB_RING_MASK];
+        }
+      } else {
+        analyser.getFloatTimeDomainData(timeData);
+      }
       analyser.getByteFrequencyData(freqData);
 
       // Time domain

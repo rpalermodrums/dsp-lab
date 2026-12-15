@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "dsplab/rt_attributes.hpp"
+
 namespace dsplab {
 
 enum class Waveform : uint8_t {
@@ -32,7 +34,7 @@ public:
     updatePhaseIncrement();
   }
 
-  [[nodiscard]] float next() noexcept {
+  [[nodiscard]] float next() noexcept DSPLAB_NONBLOCKING {
     float out = 0.0f;
     const double t = phase_;
     const double dt = phaseInc_;

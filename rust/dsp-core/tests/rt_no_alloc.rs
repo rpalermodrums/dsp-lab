@@ -3,7 +3,7 @@ use std::cell::Cell;
 
 use dsp_core::{
     FilterType, FixedModMatrix, LadderFilter, ModDest, ModSource, PolySynth, SpectralMode,
-    StftProcessor,
+    SpscRingBuffer, StftProcessor, TripleBuffer,
 };
 
 struct CountingAlloc;
@@ -163,6 +163,67 @@ fn rt_stft_processor_zero_alloc() {
             for _ in 0..6 {
                 stft.process_block(&mut block);
             }
+        }
+    });
+}
+
+#[test]
+fn rt_unison_poly_synth_zero_alloc() {
+    let mut synth = PolySynth::new();
+    synth.prepare(48_000.0, 256);
+
+    let mut params = synth.params();
+    params.unison_voices = 5;
+    params.unison_detune_cents = 18.0;
+    synth.set_params(params);
+
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+
+    assert_no_alloc("PolySynth 5-voice unison process + process_chunked", || {
+        for note in [48, 55, 60, 64, 67] {
+            synth.note_on(note, 0.8);
+        }
+        for i in 0..6 {
+            params.unison_detune_cents = 10.0 + (i as f32) * 5.0;
+            synth.set_params(params);
+            synth.process(&mut out_l, &mut out_r);
+            synth.process_chunked(&mut out_l, &mut out_r);
+        }
+        for note in [48, 55, 60, 64, 67] {
+            synth.note_off(note);
+        }
+        synth.process_chunked(&mut out_l, &mut out_r);
+    });
+}
+
+#[test]
+fn rt_spsc_ring_buffer_and_triple_buffer_zero_alloc() {
+    let rb: SpscRingBuffer<f32, 64> = SpscRingBuffer::new();
+    let tb: TripleBuffer<[f32; 16]> = TripleBuffer::new([0.0_f32; 16]);
+    let src = [0.25_f32; 16];
+    let mut dst = [0.0_f32; 16];
+
+    assert_no_alloc("SpscRingBuffer push/pop/slice", || {
+        for i in 0..128 {
+            let _ = rb.push(i as f32);
+            let _ = rb.pop();
+        }
+        for _ in 0..16 {
+            let pushed = rb.push_slice(&src);
+            let popped = rb.pop_slice(&mut dst[..pushed]);
+            assert_eq!(pushed, popped);
+        }
+    });
+
+    assert_no_alloc("TripleBuffer write/update/latest/with_latest", || {
+        for i in 0..64 {
+            tb.write([i as f32; 16]);
+            let snap = tb.latest();
+            assert_eq!(snap[0], i as f32);
+            tb.update(|buf| buf[0] = (i + 1) as f32);
+            let v = tb.with_latest(|buf| buf[0]);
+            assert_eq!(v, (i + 1) as f32);
         }
     });
 }

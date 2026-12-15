@@ -1,3 +1,5 @@
+#include <cmath>
+
 #include "dsplab/c_api.h"
 #include "dsplab/poly_synth.hpp"
 
@@ -52,6 +54,12 @@ void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, floa
     case DSPLAB_PARAM_DRIVE:          p.drive = value; break;
     case DSPLAB_PARAM_FILTER_TYPE:
       p.filterType = (value >= 0.5f) ? dsplab::FilterType::Ladder24dB : dsplab::FilterType::SvfLowpass;
+      break;
+    case DSPLAB_PARAM_UNISON_VOICES:
+      p.unisonVoices = static_cast<int>(std::lround(value));
+      break;
+    case DSPLAB_PARAM_UNISON_DETUNE_CENTS:
+      p.unisonDetuneCents = value;
       break;
   }
   synth->impl.setParams(p);

@@ -26,6 +26,8 @@ class ParamId(IntEnum):
     LFO_DEPTH = 13
     DRIVE = 14
     FILTER_TYPE = 15
+    UNISON_VOICES = 16
+    UNISON_DETUNE_CENTS = 17
 
 
 _WAVEFORM_ALIASES: dict[str, float] = {
@@ -62,6 +64,8 @@ PRESET_PARAM_MAP: dict[str, ParamId] = {
     "lfo_depth": ParamId.LFO_DEPTH,
     "drive": ParamId.DRIVE,
     "filter_type": ParamId.FILTER_TYPE,
+    "unison_voices": ParamId.UNISON_VOICES,
+    "unison_detune_cents": ParamId.UNISON_DETUNE_CENTS,
 }
 
 
@@ -115,6 +119,8 @@ class PolySynthEngine:
     ) -> None:
         repo_root = Path(__file__).resolve().parents[3]
         resolved = Path(lib_path) if lib_path else _find_library(backend, repo_root)
+        self.sample_rate = float(sample_rate)
+        self.max_block_size = int(max_block_size)
         self.backend = backend
         self.lib_path = resolved
         self._lib = ctypes.CDLL(str(resolved))
@@ -124,6 +130,15 @@ class PolySynthEngine:
         )
         if not self._handle:
             raise RuntimeError("dsplab_synth_create returned NULL")
+        self._param_cache: dict[ParamId, float] = {
+            ParamId.CUTOFF_HZ: 2000.0,
+            ParamId.RESONANCE_Q: 0.707,
+            ParamId.DRIVE: 1.0,
+            ParamId.FILTER_TYPE: 0.0,
+            ParamId.UNISON_VOICES: 1.0,
+            ParamId.UNISON_DETUNE_CENTS: 12.0,
+            ParamId.MASTER_GAIN: 0.5,
+        }
 
     def _bind_signatures(self) -> None:
         self._lib.dsplab_synth_create.argtypes = [ctypes.c_double, ctypes.c_size_t]
@@ -162,7 +177,67 @@ class PolySynthEngine:
         self._lib.dsplab_synth_note_off(self._handle, int(midi_note))
 
     def set_param(self, param: ParamId, value: float) -> None:
-        self._lib.dsplab_synth_set_param(self._handle, int(param), float(value))
+        param_id = ParamId(param)
+        fval = float(value)
+        self._param_cache[param_id] = fval
+        self._lib.dsplab_synth_set_param(self._handle, int(param_id), fval)
+
+    @property
+    def cutoff_hz(self) -> float:
+        return self._param_cache[ParamId.CUTOFF_HZ]
+
+    @cutoff_hz.setter
+    def cutoff_hz(self, value: float) -> None:
+        self.set_param(ParamId.CUTOFF_HZ, float(value))
+
+    @property
+    def resonance_q(self) -> float:
+        return self._param_cache[ParamId.RESONANCE_Q]
+
+    @resonance_q.setter
+    def resonance_q(self, value: float) -> None:
+        self.set_param(ParamId.RESONANCE_Q, float(value))
+
+    @property
+    def drive(self) -> float:
+        return self._param_cache[ParamId.DRIVE]
+
+    @drive.setter
+    def drive(self, value: float) -> None:
+        self.set_param(ParamId.DRIVE, float(value))
+
+    @property
+    def filter_type(self) -> int:
+        return int(round(self._param_cache[ParamId.FILTER_TYPE]))
+
+    @filter_type.setter
+    def filter_type(self, value: int | float | str) -> None:
+        coerced = _coerce_param_value(ParamId.FILTER_TYPE, value)
+        self.set_param(ParamId.FILTER_TYPE, coerced)
+
+    @property
+    def unison_voices(self) -> int:
+        return int(round(self._param_cache[ParamId.UNISON_VOICES]))
+
+    @unison_voices.setter
+    def unison_voices(self, value: int | float) -> None:
+        self.set_param(ParamId.UNISON_VOICES, float(int(round(value))))
+
+    @property
+    def unison_detune_cents(self) -> float:
+        return self._param_cache[ParamId.UNISON_DETUNE_CENTS]
+
+    @unison_detune_cents.setter
+    def unison_detune_cents(self, value: float) -> None:
+        self.set_param(ParamId.UNISON_DETUNE_CENTS, float(value))
+
+    @property
+    def master_gain(self) -> float:
+        return self._param_cache[ParamId.MASTER_GAIN]
+
+    @master_gain.setter
+    def master_gain(self, value: float) -> None:
+        self.set_param(ParamId.MASTER_GAIN, float(value))
 
     def load_preset(self, json_path: str | Path) -> dict[str, Any]:
         """Load and apply a dsplab.preset/v1 JSON preset to this engine."""

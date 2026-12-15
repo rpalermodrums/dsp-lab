@@ -61,6 +61,13 @@ impl WasmPolySynth {
         self.synth.set_params(p);
     }
 
+    pub fn set_unison(&mut self, voices: u8, detune_cents: f32) {
+        let mut p = self.synth.params();
+        p.unison_voices = voices.clamp(1, 7);
+        p.unison_detune_cents = detune_cents.clamp(0.0, 50.0);
+        self.synth.set_params(p);
+    }
+
     pub fn set_cutoff(&mut self, hz: f32) {
         let mut p = self.synth.params();
         p.cutoff_hz = hz;

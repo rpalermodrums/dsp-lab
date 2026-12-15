@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "dsplab/rt_attributes.hpp"
+
 namespace dsplab {
 
 enum class SvfMode : uint8_t {
@@ -35,7 +37,7 @@ public:
     updateCoefficients();
   }
 
-  [[nodiscard]] float processSample(float v0) noexcept {
+  [[nodiscard]] float processSample(float v0) noexcept DSPLAB_NONBLOCKING {
     const float v3 = v0 - ic2eq_;
     const float v1 = a1_ * ic1eq_ + a2_ * v3;
     const float v2 = ic2eq_ + a2_ * ic1eq_ + a3_ * v3;
