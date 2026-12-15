@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "dsplab/aural_measure.hpp"
 #include "dsplab/c_api.h"
 #include "dsplab/dynamics_fx.hpp"
 #include "dsplab/fdn_reverb.hpp"
@@ -15,10 +16,12 @@
 #include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/oversampler.hpp"
+#include "dsplab/phase_vocoder.hpp"
 #include "dsplab/poly_synth.hpp"
 #include "dsplab/sample_zone_engine.hpp"
 #include "dsplab/saturator.hpp"
 #include "dsplab/simd.hpp"
+#include "dsplab/sinc_resampler.hpp"
 #include "dsplab/spsc_queue.hpp"
 #include "dsplab/stft.hpp"
 #include "dsplab/svf.hpp"
@@ -1131,6 +1134,290 @@ void testSampleZoneEngineAndCAbi() {
   check(std::fabs(relL[199]) == 0.0f, "Gated SampleZoneEngine voice should decay to 0 after noteOff + 3 ms");
 }
 
+void testKaiserSincResampler() {
+  constexpr double kTwoPi = 6.28318530717958647692528676655900576;
+  constexpr double kSr44 = 44100.0;
+  constexpr double kSr48 = 48000.0;
+  constexpr size_t kN44 = 44100; // 1.0 s
+
+  std::vector<float> srcL(kN44), srcR(kN44);
+  for (size_t i = 0; i < kN44; ++i) {
+    srcL[i] = static_cast<float>(0.85 * std::sin(kTwoPi * 1000.0 * static_cast<double>(i) / kSr44));
+    srcR[i] = static_cast<float>(0.85 * std::cos(kTwoPi * 1000.0 * static_cast<double>(i) / kSr44));
+  }
+
+  const size_t exp48 = dsplab_sinc_output_frames(kN44, kSr44, kSr48);
+  check(exp48 == 48000, "dsplab_sinc_output_frames 44.1k->48k expected 48000, got " + std::to_string(exp48));
+
+  // Verify invalid arg / insufficient capacity return codes
+  size_t dummyWritten = 0;
+  std::vector<float> midL(exp48), midR(exp48);
+  check(dsplab_sinc_resample_stereo(nullptr, srcR.data(), kN44, kSr44, kSr48,
+                                    midL.data(), midR.data(), exp48, &dummyWritten) < 0,
+        "dsplab_sinc_resample_stereo null pointer must return negative");
+  check(dsplab_sinc_resample_stereo(srcL.data(), srcR.data(), kN44, kSr44, kSr48,
+                                    midL.data(), midR.data(), exp48 - 1, &dummyWritten) < 0,
+        "dsplab_sinc_resample_stereo insufficient out_capacity must return negative");
+
+  size_t written48 = 0;
+  check(dsplab_sinc_resample_stereo(srcL.data(), srcR.data(), kN44, kSr44, kSr48,
+                                    midL.data(), midR.data(), exp48, &written48) == 0,
+        "dsplab_sinc_resample_stereo 44.1k->48k failed");
+  check(written48 == 48000, "dsplab_sinc_resample_stereo written48 mismatch");
+
+  const size_t expRt = dsplab_sinc_output_frames(written48, kSr48, kSr44);
+  check(expRt == kN44, "dsplab_sinc_output_frames 48k->44.1k expected 44100");
+  std::vector<float> rtL(expRt), rtR(expRt);
+  size_t writtenRt = 0;
+  check(dsplab_sinc_resample_stereo(midL.data(), midR.data(), written48, kSr48, kSr44,
+                                    rtL.data(), rtR.data(), expRt, &writtenRt) == 0,
+        "dsplab_sinc_resample_stereo 48k->44.1k failed");
+  check(writtenRt == kN44, "dsplab_sinc_resample_stereo writtenRt mismatch");
+
+  // Frame-0 phase alignment check
+  check(std::fabs(rtL[0] - srcL[0]) < 1.0e-3f,
+        "KaiserSincResampler frame-0 alignment drifted: got " + std::to_string(rtL[0]));
+
+  double sigPow = 0.0;
+  double errPow = 0.0;
+  for (size_t i = 0; i < kN44; ++i) {
+    check(std::isfinite(rtL[i]) && std::isfinite(rtR[i]), "KaiserSincResampler produced NaN/Inf");
+    const double dl = static_cast<double>(rtL[i]) - static_cast<double>(srcL[i]);
+    const double dr = static_cast<double>(rtR[i]) - static_cast<double>(srcR[i]);
+    sigPow += static_cast<double>(srcL[i]) * srcL[i] + static_cast<double>(srcR[i]) * srcR[i];
+    errPow += dl * dl + dr * dr;
+  }
+  const double snrDb = 10.0 * std::log10(sigPow / std::max(1.0e-20, errPow));
+  check(snrDb > 65.0,
+        "KaiserSincResampler 44.1k->48k->44.1k SNR expected > 65 dB, got " + std::to_string(snrDb) + " dB");
+}
+
+void testTransientPhaseVocoder() {
+  constexpr double kTwoPi = 6.28318530717958647692528676655900576;
+  constexpr double kSr = 48000.0;
+  constexpr size_t kInFrames = 48000; // 1.0 s
+
+  std::vector<float> inL(kInFrames), inR(kInFrames);
+  for (size_t i = 0; i < kInFrames; ++i) {
+    inL[i] = static_cast<float>(0.80 * std::sin(kTwoPi * 440.0 * static_cast<double>(i) / kSr));
+    inR[i] = static_cast<float>(0.80 * std::cos(kTwoPi * 440.0 * static_cast<double>(i) / kSr));
+  }
+
+  // Radix-2 4096-pt FFT peak-bin helper (bin spacing = 48000 / 4096 = 11.71875 Hz, parabolic interp < 1 Hz)
+  auto measureFftPeakFreqHz = [&](const float* signal, size_t startOffset) -> double {
+    constexpr size_t kFftN = 4096;
+    std::vector<std::complex<double>> buf(kFftN);
+    for (size_t n = 0; n < kFftN; ++n) {
+      const double w = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(n) / static_cast<double>(kFftN)));
+      buf[n] = std::complex<double>(static_cast<double>(signal[startOffset + n]) * w, 0.0);
+    }
+    for (size_t i = 1, j = 0; i < kFftN; ++i) {
+      size_t bit = kFftN >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) std::swap(buf[i], buf[j]);
+    }
+    for (size_t len = 2; len <= kFftN; len <<= 1) {
+      const double ang = -kTwoPi / static_cast<double>(len);
+      const std::complex<double> wlen(std::cos(ang), std::sin(ang));
+      for (size_t i = 0; i < kFftN; i += len) {
+        std::complex<double> w(1.0, 0.0);
+        for (size_t j = 0; j < len / 2; ++j) {
+          const auto u = buf[i + j];
+          const auto v = buf[i + j + len / 2] * w;
+          buf[i + j] = u + v;
+          buf[i + j + len / 2] = u - v;
+          w *= wlen;
+        }
+      }
+    }
+    size_t peakBin = 1;
+    double peakMag = 0.0;
+    for (size_t k = 1; k < kFftN / 2; ++k) {
+      const double m = std::abs(buf[k]);
+      if (m > peakMag) {
+        peakMag = m;
+        peakBin = k;
+      }
+    }
+    double delta = 0.0;
+    if (peakBin > 1 && peakBin + 1 < kFftN / 2) {
+      const double a = std::log(std::max(1.0e-12, std::abs(buf[peakBin - 1])));
+      const double b = std::log(std::max(1.0e-12, std::abs(buf[peakBin])));
+      const double c = std::log(std::max(1.0e-12, std::abs(buf[peakBin + 1])));
+      const double denom = a - 2.0 * b + c;
+      if (std::abs(denom) > 1.0e-12) {
+        delta = 0.5 * (a - c) / denom;
+      }
+    }
+    return (static_cast<double>(peakBin) + delta) * kSr / static_cast<double>(kFftN);
+  };
+
+  for (double ratio : {1.25, 0.80}) {
+    const size_t expOut = dsplab_pvoc_output_frames(kInFrames, ratio);
+    check(expOut == static_cast<size_t>(std::llround(static_cast<double>(kInFrames) * ratio)),
+          "dsplab_pvoc_output_frames mismatch");
+    std::vector<float> outL(expOut), outR(expOut);
+    size_t written = 0;
+    check(dsplab_pvoc_time_stretch_stereo(inL.data(), inR.data(), kInFrames, kSr, ratio,
+                                          outL.data(), outR.data(), expOut, &written) == 0,
+          "dsplab_pvoc_time_stretch_stereo failed");
+    check(written == expOut, "dsplab_pvoc_time_stretch_stereo written count mismatch");
+
+    double energy = 0.0;
+    for (size_t i = 0; i < written; ++i) {
+      check(std::isfinite(outL[i]) && std::isfinite(outR[i]), "TransientPhaseVocoder produced NaN/Inf");
+      energy += static_cast<double>(outL[i]) * outL[i];
+    }
+    check(energy > 100.0, "TransientPhaseVocoder energy too low");
+
+    const double estHz = measureFftPeakFreqHz(outL.data(), 4096);
+    check(std::abs(estHz - 440.0) < 4.0,
+          "TransientPhaseVocoder ratio=" + std::to_string(ratio) +
+              " drifted from 440 Hz: got " + std::to_string(estHz) + " Hz");
+  }
+
+  // Verify transient drum/pluck burst survives 1.4x time-stretch cleanly
+  std::vector<float> drumL(24000, 0.0f), drumR(24000, 0.0f);
+  for (size_t hit : {4000u, 12000u, 19000u}) {
+    for (size_t k = 0; k < 2000 && hit + k < drumL.size(); ++k) {
+      const double t = static_cast<double>(k) / kSr;
+      const float click = static_cast<float>(std::exp(-t * 45.0) * std::sin(kTwoPi * 180.0 * t));
+      drumL[hit + k] += click;
+      drumR[hit + k] += click;
+    }
+  }
+  const size_t drumOutN = dsplab_pvoc_output_frames(drumL.size(), 1.4);
+  std::vector<float> drumOutL(drumOutN), drumOutR(drumOutN);
+  size_t drumWritten = 0;
+  check(dsplab_pvoc_time_stretch_stereo(drumL.data(), drumR.data(), drumL.size(), kSr, 1.4,
+                                        drumOutL.data(), drumOutR.data(), drumOutN, &drumWritten) == 0,
+        "TransientPhaseVocoder drum stretch failed");
+  float drumPeak = 0.0f;
+  for (float v : drumOutL) {
+    check(std::isfinite(v), "TransientPhaseVocoder drum output NaN/Inf");
+    drumPeak = std::max(drumPeak, std::fabs(v));
+  }
+  check(drumPeak > 0.35f, "TransientPhaseVocoder smeared transient peak too low: " + std::to_string(drumPeak));
+}
+
+void testAuralMeasureAndStemEq() {
+  constexpr double kPi = 3.14159265358979323846264338327950288;
+  constexpr double kTwoPi = 6.28318530717958647692528676655900576;
+  constexpr double kSr = 48000.0;
+
+  // 1. BS.1770-4 Loudness:
+  //    - 0 dBFS stereo 1 kHz sine -> 0.00 +- 0.15 LUFS (Stage 1 +0.691 dB @ 1 kHz cancels -0.691 offset)
+  //    - -0.691 dBFS stereo 1 kHz sine -> -0.691 +- 0.15 LUFS
+  //    - Bilinear retuning @ 44.1 kHz & two-stage gating invariance across trailing digital silence
+  constexpr size_t kN = 168000; // 3.5 s @ 48 kHz
+  const double calAmp = std::pow(10.0, -0.691 / 20.0);
+  std::vector<float> sine1kFull(kN), sine1kCal(kN);
+  for (size_t i = 0; i < kN; ++i) {
+    const double s1k = std::sin(kTwoPi * 1000.0 * static_cast<double>(i) / kSr);
+    sine1kFull[i] = static_cast<float>(s1k);
+    sine1kCal[i] = static_cast<float>(calAmp * s1k);
+  }
+
+  dsplab_aural_metrics_t m1kFull{};
+  check(dsplab_aural_measure_stereo(sine1kFull.data(), sine1kFull.data(), kN, 0, kN, kSr, &m1kFull) == 0,
+        "dsplab_aural_measure_stereo 1 kHz 0 dBFS failed");
+  check(std::abs(m1kFull.integrated_lufs - 0.0) <= 0.15,
+        "BS.1770-4 0 dBFS stereo 1 kHz sine expected 0.00 +- 0.15 LUFS, got " +
+            std::to_string(m1kFull.integrated_lufs));
+  check(m1kFull.spectral_centroid_hz > 900.0 && m1kFull.spectral_centroid_hz < 1100.0,
+        "1 kHz spectral centroid out of range: " + std::to_string(m1kFull.spectral_centroid_hz));
+
+  dsplab_aural_metrics_t m1kCal{};
+  check(dsplab_aural_measure_stereo(sine1kCal.data(), sine1kCal.data(), kN, 0, kN, kSr, &m1kCal) == 0,
+        "dsplab_aural_measure_stereo calibrated 1 kHz failed");
+  check(std::abs(m1kCal.integrated_lufs - (-0.691)) <= 0.15,
+        "BS.1770-4 calibrated -0.691 dBFS 1 kHz stereo sine expected -0.691 +- 0.15 LUFS, got " +
+            std::to_string(m1kCal.integrated_lufs));
+
+  // Verify two-stage gating (-70 LUFS abs + -10 LU rel) rejects 2.0 s of trailing digital silence
+  // (without gating, 2.0 s of silence drops 3.5 s loudness by ~1.9 LU to ~-2.6 LUFS; with BS.1770-4
+  // gating, only the 3 straddling 400 ms transition blocks pass -10 LU, staying within 0.30 LU!)
+  std::vector<float> gatedSine = sine1kCal;
+  gatedSine.resize(kN + 96000, 0.0f);
+  dsplab_aural_metrics_t mGated{};
+  check(dsplab_aural_measure_stereo(gatedSine.data(), gatedSine.data(), gatedSine.size(),
+                                    0, gatedSine.size(), kSr, &mGated) == 0,
+        "dsplab_aural_measure_stereo gated sine failed");
+  check(std::abs(mGated.integrated_lufs - m1kCal.integrated_lufs) < 0.30,
+        "BS.1770-4 two-stage gate failed to reject digital silence: got " +
+            std::to_string(mGated.integrated_lufs));
+
+  // 2. +45 deg fs/4 cosine inter-sample True-Peak (> +2.5 dBTP, theoretical +3.01 dBTP)
+  constexpr size_t kTpTotal = 16000;
+  constexpr size_t kTpStart = 2000;
+  constexpr size_t kTpEnd = 14000;
+  std::vector<float> tpBuf(kTpTotal, 0.0f);
+  for (size_t i = kTpStart; i < kTpEnd; ++i) {
+    double env = 1.0;
+    if (i - kTpStart < 64) {
+      env = static_cast<double>(i - kTpStart) / 64.0;
+    } else if (kTpEnd - 1 - i < 64) {
+      env = static_cast<double>(kTpEnd - 1 - i) / 64.0;
+    }
+    tpBuf[i] = static_cast<float>(env * std::sqrt(2.0) * std::cos(0.5 * kPi * static_cast<double>(i) + 0.25 * kPi));
+  }
+  dsplab_aural_metrics_t mTp{};
+  check(dsplab_aural_measure_stereo(tpBuf.data(), tpBuf.data(), kTpTotal, kTpStart, kTpEnd, kSr, &mTp) == 0,
+        "dsplab_aural_measure_stereo True-Peak slice failed");
+  check(mTp.true_peak_dbtp > 2.5 && mTp.true_peak_dbtp < 3.2,
+        "4x True-Peak on +45 deg fs/4 cosine expected > +2.5 dBTP (~+3.01 dBTP), got " +
+            std::to_string(mTp.true_peak_dbtp));
+  check(mTp.true_peak_frame >= kTpStart && mTp.true_peak_frame < kTpEnd,
+        "true_peak_frame fell outside [start_frame, end_frame)");
+  check(mTp.analyzed_start_frame == kTpStart && mTp.analyzed_end_frame == kTpEnd,
+        "analyzed_start_frame/end_frame mismatch");
+
+  // 3. Zero-Phase Mid-Side Stem EQ (> 40 dB Mid vs Side isolation)
+  constexpr size_t kStemN = 48000;
+  std::vector<float> compL(kStemN), compR(kStemN);
+  for (size_t i = 0; i < kStemN; ++i) {
+    const float mid = static_cast<float>(0.45 * std::sin(kTwoPi * 440.0 * static_cast<double>(i) / kSr));
+    const float side = static_cast<float>(0.45 * std::sin(kTwoPi * 1760.0 * static_cast<double>(i) / kSr));
+    compL[i] = mid + side;
+    compR[i] = mid - side;
+  }
+
+  auto dftAmp = [&](const std::vector<float>& buf, double freqHz) -> double {
+    constexpr size_t s0 = 4800;
+    constexpr size_t s1 = 43200;
+    const double omega = kTwoPi * freqHz / kSr;
+    double re = 0.0;
+    double im = 0.0;
+    for (size_t i = s0; i < s1; ++i) {
+      const double ang = omega * static_cast<double>(i);
+      re += static_cast<double>(buf[i]) * std::cos(ang);
+      im -= static_cast<double>(buf[i]) * std::sin(ang);
+    }
+    return 2.0 * std::hypot(re, im) / static_cast<double>(s1 - s0);
+  };
+
+  std::vector<float> outMidL(kStemN), outMidR(kStemN);
+  check(dsplab_stem_eq_mid_side(compL.data(), compR.data(), kStemN, kSr,
+                                0.0f, 900.0f, 1.0f, 0.0f,
+                                outMidL.data(), outMidR.data()) == 0,
+        "dsplab_stem_eq_mid_side Mid extraction failed");
+  const double midIsoDb =
+      20.0 * std::log10(std::max(1.0e-12, dftAmp(outMidL, 440.0)) / std::max(1.0e-12, dftAmp(outMidL, 1760.0)));
+  check(midIsoDb > 40.0,
+        "Mid stem isolation expected > 40 dB, got " + std::to_string(midIsoDb) + " dB");
+
+  std::vector<float> outSideL(kStemN), outSideR(kStemN);
+  check(dsplab_stem_eq_mid_side(compL.data(), compR.data(), kStemN, kSr,
+                                900.0f, 0.0f, 0.0f, 1.0f,
+                                outSideL.data(), outSideR.data()) == 0,
+        "dsplab_stem_eq_mid_side Side extraction failed");
+  const double sideIsoDb =
+      20.0 * std::log10(std::max(1.0e-12, dftAmp(outSideL, 1760.0)) / std::max(1.0e-12, dftAmp(outSideL, 440.0)));
+  check(sideIsoDb > 40.0,
+        "Side stem isolation expected > 40 dB, got " + std::to_string(sideIsoDb) + " dB");
+}
+
 } // namespace
 
 int main() {
@@ -1155,6 +1442,9 @@ int main() {
   testAntiClickStealSustainPanicSeekFlush();
   testStereoFxSuiteAndCAbi();
   testSampleZoneEngineAndCAbi();
+  testKaiserSincResampler();
+  testTransientPhaseVocoder();
+  testAuralMeasureAndStemEq();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

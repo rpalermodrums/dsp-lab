@@ -1,4 +1,5 @@
 pub mod adsr;
+pub mod aural_measure;
 pub mod delay;
 pub mod dynamics_fx;
 pub mod fdn_reverb;
@@ -11,10 +12,12 @@ pub mod mod_matrix;
 pub mod modulation_fx;
 pub mod offline_ops;
 pub mod oscillator;
+pub mod phase_vocoder;
 pub mod poly_synth;
 pub mod ring_buffer;
 pub mod sample_zone_engine;
 pub mod saturator;
+pub mod sinc_resampler;
 pub mod smoother;
 pub mod stft;
 pub mod svf;
@@ -23,6 +26,9 @@ pub mod unison_osc;
 pub mod wdf_clipper;
 
 pub use adsr::AdsrEnvelope;
+pub use aural_measure::{
+    aural_measure_stereo, stem_eq_mid_side, AuralMetrics, AURAL_PROFILE_ID, STEM_EQ_PROFILE_ID,
+};
 pub use delay::FractionalDelayLine;
 pub use dynamics_fx::LookaheadCompressorLimiter;
 pub use fdn_reverb::FdnReverb8;
@@ -35,10 +41,18 @@ pub use mod_matrix::{FixedModMatrix, ModDest, ModRoute, ModSource};
 pub use modulation_fx::{StereoChorus, StereoPhaser};
 pub use offline_ops::{normalize_stereo_peak, zero_phase_filtfilt};
 pub use oscillator::{PolyBlepOscillator, Waveform};
+pub use phase_vocoder::{
+    pvoc_output_frames, pvoc_time_stretch_stereo, TransientPhaseVocoder, PVOC_FFT_SIZE,
+    PVOC_PROFILE_ID, PVOC_SYNTH_HOP,
+};
 pub use poly_synth::{FilterType, PolySynth, SynthParams};
 pub use ring_buffer::SpscRingBuffer;
 pub use sample_zone_engine::{SampleZoneEngine, MAX_SAMPLER_VOICES, MAX_SAMPLE_ZONES};
 pub use saturator::OversampledSaturator;
+pub use sinc_resampler::{
+    bessel_i0, sinc_output_frames, sinc_resample_stereo, KaiserSincResampler, SINC_KAISER_BETA,
+    SINC_NUM_BRANCHES, SINC_PROFILE_ID, SINC_TAPS_PER_BRANCH,
+};
 pub use smoother::OnePoleSmoother;
 pub use stft::{SpectralMode, StftProcessor};
 pub use svf::{SvfMode, TptSvf};

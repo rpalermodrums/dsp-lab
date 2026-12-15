@@ -76,6 +76,44 @@ void dsplab_sampler_note_on(dsplab_sampler_t* s, int32_t midi_key, float velocit
 void dsplab_sampler_note_off(dsplab_sampler_t* s, int32_t midi_key);
 void dsplab_sampler_process(dsplab_sampler_t* s, float* out_l, float* out_r, size_t num_frames);
 
+/* Wave 5 Offline DSP & AURAL Measurement Kernels C ABI */
+typedef struct dsplab_aural_metrics {
+  double integrated_lufs;
+  double max_momentary_lufs;
+  double max_short_term_lufs;
+  double true_peak_dbtp;
+  size_t true_peak_frame;
+  double spectral_centroid_hz;
+  double mean_spectral_flux;
+  size_t analyzed_start_frame;
+  size_t analyzed_end_frame;
+} dsplab_aural_metrics_t;
+
+size_t dsplab_sinc_output_frames(size_t in_frames, double src_sr, double target_sr);
+int32_t dsplab_sinc_resample_stereo(
+    const float* in_l, const float* in_r, size_t in_frames,
+    double src_sr, double target_sr,
+    float* out_l, float* out_r, size_t out_capacity,
+    size_t* out_written);
+
+size_t dsplab_pvoc_output_frames(size_t in_frames, double stretch_ratio);
+int32_t dsplab_pvoc_time_stretch_stereo(
+    const float* in_l, const float* in_r, size_t in_frames,
+    double sample_rate, double stretch_ratio,
+    float* out_l, float* out_r, size_t out_capacity,
+    size_t* out_written);
+
+int32_t dsplab_aural_measure_stereo(
+    const float* in_l, const float* in_r, size_t total_frames,
+    size_t start_frame, size_t end_frame, double sample_rate,
+    dsplab_aural_metrics_t* out_metrics);
+
+int32_t dsplab_stem_eq_mid_side(
+    const float* in_l, const float* in_r, size_t num_frames,
+    double sample_rate, float hp_hz, float lp_hz,
+    float mid_gain, float side_gain,
+    float* out_l, float* out_r);
+
 #ifdef __cplusplus
 }
 #endif

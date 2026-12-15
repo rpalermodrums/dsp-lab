@@ -1,9 +1,13 @@
 #include <cmath>
+#include <new>
 
+#include "dsplab/aural_measure.hpp"
 #include "dsplab/c_api.h"
 #include "dsplab/fx_processor.hpp"
+#include "dsplab/phase_vocoder.hpp"
 #include "dsplab/poly_synth.hpp"
 #include "dsplab/sample_zone_engine.hpp"
+#include "dsplab/sinc_resampler.hpp"
 
 struct dsplab_synth {
   dsplab::PolySynth impl;
@@ -171,6 +175,82 @@ void dsplab_sampler_note_off(dsplab_sampler_t* s, int32_t midi_key) {
 void dsplab_sampler_process(dsplab_sampler_t* s, float* out_l, float* out_r, size_t num_frames) {
   if (s && out_l && out_r) {
     s->impl.process(out_l, out_r, num_frames);
+  }
+}
+
+/* ---- Wave 5 Offline DSP & AURAL Measurement Kernels ---- */
+
+size_t dsplab_sinc_output_frames(size_t in_frames, double src_sr, double target_sr) {
+  return dsplab::KaiserSincResampler::outputFrames(in_frames, src_sr, target_sr);
+}
+
+int32_t dsplab_sinc_resample_stereo(const float* in_l, const float* in_r, size_t in_frames,
+                                    double src_sr, double target_sr,
+                                    float* out_l, float* out_r, size_t out_capacity,
+                                    size_t* out_written) {
+  try {
+    dsplab::KaiserSincResampler resampler;
+    return resampler.resampleStereo(in_l, in_r, in_frames, src_sr, target_sr,
+                                    out_l, out_r, out_capacity, out_written);
+  } catch (...) {
+    return -99;
+  }
+}
+
+size_t dsplab_pvoc_output_frames(size_t in_frames, double stretch_ratio) {
+  return dsplab::TransientPhaseVocoder::outputFrames(in_frames, stretch_ratio);
+}
+
+int32_t dsplab_pvoc_time_stretch_stereo(const float* in_l, const float* in_r, size_t in_frames,
+                                        double sample_rate, double stretch_ratio,
+                                        float* out_l, float* out_r, size_t out_capacity,
+                                        size_t* out_written) {
+  try {
+    dsplab::TransientPhaseVocoder pvoc;
+    return pvoc.timeStretchStereo(in_l, in_r, in_frames, sample_rate, stretch_ratio,
+                                  out_l, out_r, out_capacity, out_written);
+  } catch (...) {
+    return -99;
+  }
+}
+
+int32_t dsplab_aural_measure_stereo(const float* in_l, const float* in_r, size_t total_frames,
+                                    size_t start_frame, size_t end_frame, double sample_rate,
+                                    dsplab_aural_metrics_t* out_metrics) {
+  if (!out_metrics) {
+    return -1;
+  }
+  try {
+    dsplab::AuralMetrics m{};
+    const int32_t rc = dsplab::measureAuralStereo(in_l, in_r, total_frames,
+                                                  start_frame, end_frame, sample_rate, m);
+    if (rc != 0) {
+      return rc;
+    }
+    out_metrics->integrated_lufs = m.integratedLufs;
+    out_metrics->max_momentary_lufs = m.maxMomentaryLufs;
+    out_metrics->max_short_term_lufs = m.maxShortTermLufs;
+    out_metrics->true_peak_dbtp = m.truePeakDbtp;
+    out_metrics->true_peak_frame = m.truePeakFrame;
+    out_metrics->spectral_centroid_hz = m.spectralCentroidHz;
+    out_metrics->mean_spectral_flux = m.meanSpectralFlux;
+    out_metrics->analyzed_start_frame = m.analyzedStartFrame;
+    out_metrics->analyzed_end_frame = m.analyzedEndFrame;
+    return 0;
+  } catch (...) {
+    return -99;
+  }
+}
+
+int32_t dsplab_stem_eq_mid_side(const float* in_l, const float* in_r, size_t num_frames,
+                                double sample_rate, float hp_hz, float lp_hz,
+                                float mid_gain, float side_gain,
+                                float* out_l, float* out_r) {
+  try {
+    return dsplab::stemEqMidSide(in_l, in_r, num_frames, sample_rate,
+                                 hp_hz, lp_hz, mid_gain, side_gain, out_l, out_r);
+  } catch (...) {
+    return -99;
   }
 }
 

@@ -21,8 +21,17 @@ from dsplab_py import (
     SoftClipStage,
     StereoFxEngine,
     StreamingWavWriter,
+    build_preroll_warp_markers,
+    capabilities_list,
+    extract_stem_mid_side_eq,
     load_preset,
+    measure_aural_buffers,
+    measure_aural_wav,
+    quantized_pre_roll_beats,
+    resample_wav,
+    warp_wav_with_preroll,
 )
+from dsplab_py.pocket_adapters import _read_wav_stereo_f32, _write_wav_stereo_pcm16_exclusive
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PRESETS_DIR = REPO_ROOT / "presets"
@@ -762,6 +771,440 @@ def test_sample_zone_player_both_backends() -> dict[str, tuple[int, float, float
     return stats
 
 
+def _dft_tone_amplitude(samples, sr: float, freq_hz: float) -> float:
+    """Compute exact normalized DFT amplitude at `freq_hz` over `samples`."""
+    n = len(samples)
+    assert n > 0
+    omega = 2.0 * math.pi * freq_hz / sr
+    re = 0.0
+    im = 0.0
+    cos_fn = math.cos
+    sin_fn = math.sin
+    for i, x in enumerate(samples):
+        ang = omega * i
+        re += x * cos_fn(ang)
+        im -= x * sin_fn(ang)
+    return 2.0 * math.hypot(re, im) / n
+
+
+def _estimate_dominant_freq_hz(samples, sr: float) -> tuple[float, float]:
+    """Return `(zero_crossing_hz, dft_peak_hz)` on a steady-state sinusoidal slice."""
+    crossings: list[float] = []
+    for i in range(len(samples) - 1):
+        y0 = samples[i]
+        y1 = samples[i + 1]
+        if y0 <= 0.0 < y1:
+            frac = -y0 / (y1 - y0) if (y1 - y0) != 0.0 else 0.0
+            crossings.append(i + frac)
+    assert len(crossings) >= 4, "Expected sinusoidal upward zero crossings"
+    zc_hz = ((len(crossings) - 1) * sr) / (crossings[-1] - crossings[0])
+
+    #Hann-windowed sub-slice for fine Goertzel/DFT sweep around 360..520 Hz
+    win_len = min(len(samples), 16_384)
+    windowed = [
+        samples[i] * (0.5 - 0.5 * math.cos(2.0 * math.pi * i / max(1, win_len - 1)))
+        for i in range(win_len)
+    ]
+    best_coarse_hz = 440.0
+    best_coarse_amp = -1.0
+    for f_int in range(360, 521, 2):
+        amp = _dft_tone_amplitude(windowed, sr, float(f_int))
+        if amp > best_coarse_amp:
+            best_coarse_amp = amp
+            best_coarse_hz = float(f_int)
+
+    best_fine_hz = best_coarse_hz
+    best_fine_amp = best_coarse_amp
+    for step in range(-12, 13):
+        cand_hz = best_coarse_hz + 0.25 * step
+        amp = _dft_tone_amplitude(windowed, sr, cand_hz)
+        if amp > best_fine_amp:
+            best_fine_amp = amp
+            best_fine_hz = cand_hz
+
+    return zc_hz, best_fine_hz
+
+
+def test_sinc_resample_wav_both_backends() -> dict[str, float]:
+    """(k) resample_wav (dsplab_sinc/v1): 44.1k -> 48k -> 44.1k SNR > 55 dB, SHA-256 receipt, overwrite refusal."""
+    caps = capabilities_list()
+    assert caps["schema"] == "dsplab.capabilities/v1"
+    for required_profile in (
+        "dsplab_sinc/v1",
+        "dsplab_pvoc_transient/v1",
+        "dsplab_aural_measure/v1",
+        "dsplab_stem_eq/v1",
+        "dsplab_reference/v1",
+    ):
+        assert required_profile in caps["profiles"], f"Missing profile {required_profile}"
+    for b_name in ("rust", "cpp"):
+        assert caps["backends"][b_name]["available"], f"Backend {b_name} unavailable in capabilities_list()"
+        assert caps["backends"][b_name]["wave5_ready"], f"Backend {b_name} missing Wave 5 symbols"
+
+    sr_44k = 44_100
+    sr_48k = 48_000
+    frames_44k = 22_050  # 0.5 s exact
+    src_l = [0.85 * math.sin(2.0 * math.pi * 1000.0 * i / sr_44k) for i in range(frames_44k)]
+    src_r = [0.85 * math.cos(2.0 * math.pi * 1000.0 * i / sr_44k) for i in range(frames_44k)]
+
+    snrs: dict[str, float] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        in_wav = tmp_dir / "sine_1k_44k.wav"
+        _write_wav_stereo_pcm16_exclusive(in_wav, src_l, src_r, sr_44k)
+        ref_l, ref_r, ref_sr = _read_wav_stereo_f32(in_wav)
+        assert ref_sr == sr_44k and len(ref_l) == frames_44k
+
+        # Also verify IEEE float32 WAV input decoding works cleanly
+        float_wav = tmp_dir / "sine_f32.wav"
+        n_f32 = 1024
+        f32_payload = struct.pack(
+            f"<{n_f32 * 2}f",
+            *[v for i in range(n_f32) for v in (src_l[i], src_r[i])],
+        )
+        f32_hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + len(f32_payload),
+            b"WAVE",
+            b"fmt ",
+            16,
+            3,  # IEEE float
+            2,
+            sr_44k,
+            sr_44k * 8,
+            8,
+            32,
+            b"data",
+            len(f32_payload),
+        )
+        float_wav.write_bytes(f32_hdr + f32_payload)
+        f32_out = tmp_dir / "sine_f32_48k.wav"
+        f32_rec = resample_wav(float_wav, f32_out, sr_48k, backend="rust")
+        assert f32_rec["output_frames"] == round(n_f32 * sr_48k / sr_44k)
+
+        for backend in ("rust", "cpp"):
+            # Verify FileExistsError overwrite refusal before any mutation
+            existing_target = tmp_dir / f"existing_{backend}.wav"
+            sentinel_bytes = b"DO_NOT_OVERWRITE"
+            existing_target.write_bytes(sentinel_bytes)
+            raised = False
+            try:
+                resample_wav(in_wav, existing_target, sr_48k, backend=backend)
+            except FileExistsError:
+                raised = True
+            assert raised, f"Expected FileExistsError when output_path exists ({backend})"
+            assert existing_target.read_bytes() == sentinel_bytes
+
+            mid_48k = tmp_dir / f"mid_48k_{backend}.wav"
+            rt_44k = tmp_dir / f"roundtrip_44k_{backend}.wav"
+            rec_up = resample_wav(in_wav, mid_48k, sr_48k, backend=backend)
+            rec_dn = resample_wav(mid_48k, rt_44k, sr_44k, backend=backend)
+
+            for rec in (rec_up, rec_dn):
+                assert rec["schema"] == "dsplab.dsp-resample/v1"
+                assert rec["profile"] == "dsplab_sinc/v1"
+                assert rec["backend"] == backend
+                assert rec["human_listening"] == "not_performed"
+                assert len(rec["input_sha256"]) == 64
+                assert len(rec["output_sha256"]) == 64
+                assert rec["input_sha256"] != rec["output_sha256"]
+
+            assert rec_up["src_sr"] == sr_44k and rec_up["target_sr"] == sr_48k
+            assert rec_up["input_frames"] == frames_44k and rec_up["output_frames"] == 24_000
+            assert rec_dn["input_sha256"] == rec_up["output_sha256"]
+            assert rec_dn["output_frames"] == frames_44k
+
+            out_l, out_r, out_sr = _read_wav_stereo_f32(rt_44k)
+            assert out_sr == sr_44k and len(out_l) == frames_44k
+            _check_finite_and_stats(out_l, out_r)
+
+            guard = 512
+            sig_pow = 0.0
+            err_pow = 0.0
+            for i in range(guard, frames_44k - guard):
+                dl = out_l[i] - ref_l[i]
+                dr = out_r[i] - ref_r[i]
+                sig_pow += ref_l[i] * ref_l[i] + ref_r[i] * ref_r[i]
+                err_pow += dl * dl + dr * dr
+            snr_db = 10.0 * math.log10(sig_pow / max(1e-20, err_pow))
+            assert snr_db > 55.0, (
+                f"Expected 44.1k->48k->44.1k 16-bit WAV SNR > 55 dB on {backend}, got {snr_db:.2f} dB"
+            )
+            snrs[backend] = snr_db
+
+    return snrs
+
+
+def test_pvoc_warp_wav_with_preroll_both_backends() -> dict[str, tuple[float, float]]:
+    """(l) warp_wav_with_preroll (dsplab_pvoc_transient/v1): 0.8x & 1.25x preserve 440 Hz within +-8 Hz."""
+    assert quantized_pre_roll_beats(8.0, 4) == 8
+    assert quantized_pre_roll_beats(6.5, 4) == 4
+    assert quantized_pre_roll_beats(3.5, 4) == 0
+    assert quantized_pre_roll_beats(0.0, 4) == 0
+
+    markers_test = build_preroll_warp_markers(4.0, 8.0, 120.0)
+    assert len(markers_test) >= 12
+    assert any(
+        m["is_anchor"] and abs(m["beat_time"] - 4.0) < 1e-7 and abs(m["arrangement_qn"]) < 1e-7
+        for m in markers_test
+    )
+
+    sr = 48_000
+    # 4.0 s @ 120 BPM = 8 beats total (4 beats available before start_sec=2.0 + 4 beats body)
+    total_frames = sr * 4
+    tone_l = [0.70 * math.sin(2.0 * math.pi * 440.0 * i / sr) for i in range(total_frames)]
+    tone_r = [0.70 * math.cos(2.0 * math.pi * 440.0 * i / sr) for i in range(total_frames)]
+
+    freqs: dict[str, tuple[float, float]] = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        src_wav = tmp_dir / "tone_440_120bpm.wav"
+        _write_wav_stereo_pcm16_exclusive(src_wav, tone_l, tone_r, sr)
+
+        for backend in ("rust", "cpp"):
+            # Verify FileExistsError overwrite refusal
+            existing_out = tmp_dir / f"warp_exists_{backend}.wav"
+            existing_out.write_bytes(b"NO_CLOBBER")
+            raised = False
+            try:
+                warp_wav_with_preroll(src_wav, existing_out, 120.0, 150.0, backend=backend)
+            except FileExistsError:
+                raised = True
+            assert raised, f"Expected FileExistsError in warp_wav_with_preroll ({backend})"
+
+            # 1) 120 BPM -> 150 BPM (stretch_ratio = 0.8x), start_sec=2.0 (4 beats in), preferred=6.0 -> pre_roll=4
+            fast_wav = tmp_dir / f"warped_150bpm_{backend}.wav"
+            rec_fast = warp_wav_with_preroll(
+                src_wav,
+                fast_wav,
+                src_bpm=120.0,
+                target_bpm=150.0,
+                start_sec=2.0,
+                duration_beats=4.0,
+                preferred_pre_beats=6.0,
+                beats_per_bar=4,
+                backend=backend,
+            )
+            assert rec_fast["schema"] == "dsplab.dsp-preroll-warp/v1"
+            assert rec_fast["profile"] == "dsplab_pvoc_transient/v1"
+            assert rec_fast["backend"] == backend
+            assert rec_fast["human_listening"] == "not_performed"
+            assert rec_fast["pre_roll_beats"] == 4 and rec_fast["pre_roll_beats"] % 4 == 0
+            assert abs(rec_fast["stretch_ratio"] - 0.8) < 1e-6
+            assert abs(rec_fast["output_frames"] - round(total_frames * 0.8)) <= 4
+            assert len(rec_fast["warp_markers"]) >= 6
+            assert any(
+                m["is_anchor"] and abs(m["beat_time"] - 4.0) < 1e-6
+                for m in rec_fast["warp_markers"]
+            )
+
+            fast_l, fast_r, fast_sr = _read_wav_stereo_f32(fast_wav)
+            assert fast_sr == sr
+            _, fast_rms = _check_finite_and_stats(fast_l, fast_r)
+            assert fast_rms > 0.1
+            fast_zc_hz, fast_dft_hz = _estimate_dominant_freq_hz(fast_l[4096:-4096], float(sr))
+            assert abs(fast_zc_hz - 440.0) <= 8.0 and abs(fast_dft_hz - 440.0) <= 8.0, (
+                f"0.8x phase-vocoder pitch drifted on {backend}: zc={fast_zc_hz:.2f} Hz, dft={fast_dft_hz:.2f} Hz"
+            )
+
+            # 2) 120 BPM -> 96 BPM (stretch_ratio = 1.25x), start_sec=2.0, preferred=8.0 -> pre_roll=4
+            slow_wav = tmp_dir / f"warped_96bpm_{backend}.wav"
+            rec_slow = warp_wav_with_preroll(
+                src_wav,
+                slow_wav,
+                src_bpm=120.0,
+                target_bpm=96.0,
+                start_sec=2.0,
+                duration_beats=4.0,
+                preferred_pre_beats=8.0,
+                beats_per_bar=4,
+                backend=backend,
+            )
+            assert rec_slow["pre_roll_beats"] == 4
+            assert abs(rec_slow["stretch_ratio"] - 1.25) < 1e-6
+            assert abs(rec_slow["output_frames"] - round(total_frames * 1.25)) <= 4
+            assert len(rec_slow["warp_markers"]) >= 6
+
+            slow_l, slow_r, slow_sr = _read_wav_stereo_f32(slow_wav)
+            assert slow_sr == sr
+            _, slow_rms = _check_finite_and_stats(slow_l, slow_r)
+            assert slow_rms > 0.1
+            slow_zc_hz, slow_dft_hz = _estimate_dominant_freq_hz(slow_l[4096:-4096], float(sr))
+            assert abs(slow_zc_hz - 440.0) <= 8.0 and abs(slow_dft_hz - 440.0) <= 8.0, (
+                f"1.25x phase-vocoder pitch drifted on {backend}: zc={slow_zc_hz:.2f} Hz, dft={slow_dft_hz:.2f} Hz"
+            )
+            freqs[backend] = (fast_dft_hz, slow_dft_hz)
+
+    return freqs
+
+
+def test_aural_measure_both_backends() -> dict[str, tuple[float, float]]:
+    """(m) measure_aural_buffers (dsplab_aural_measure/v1): BS.1770-4 LUFS & +45 deg fs/4 > 2.5 dBTP."""
+    sr = 48_000.0
+    frames_sine = int(3.5 * sr)  # 3.5 s covers 400 ms momentary, 3.0 s short-term, and gated integrated
+    # In ITU-R BS.1770-4, Stage 1 (+4 dB shelf @ 1682 Hz) has +0.691 dB gain at 1 kHz, cancelling the
+    # -0.691 constant so a 0 dBFS stereo 1 kHz sine measures 0.00 +- 0.15 LUFS, while a -0.691 dBFS
+    # stereo 1 kHz sine (and a 0 dBFS 250 Hz stereo sine) measures -0.691 +- 0.15 LUFS.
+    sine_1k_0dbfs = [math.sin(2.0 * math.pi * 1000.0 * i / sr) for i in range(frames_sine)]
+    amp_m0691 = 10.0 ** (-0.691 / 20.0)
+    sine_1k_cal = [amp_m0691 * x for x in sine_1k_0dbfs]
+
+    # ITU-R BS.1770-4 Annex 2 0-dBFS-sample-normalized +45 deg fs/4 cosine ([+1, -1, -1, +1, ...] -> +3.01 dBTP)
+    frames_tp = 24_000
+    cos_fs4_45deg = [
+        math.sqrt(2.0) * math.cos(0.5 * math.pi * i + 0.25 * math.pi)
+        for i in range(frames_tp)
+    ]
+    assert max(abs(x) for x in cos_fs4_45deg) <= 1.00001
+
+    results: dict[str, tuple[float, float]] = {}
+    lufs_0dbfs_by_backend: dict[str, float] = {}
+    for backend in ("rust", "cpp"):
+        m_0db = measure_aural_buffers(sine_1k_0dbfs, sine_1k_0dbfs, sr, backend=backend)
+        assert m_0db["schema"] == "dsplab.aural-measurement/v1"
+        assert m_0db["profile"] == "dsplab_aural_measure/v1"
+        assert m_0db["evidence_kind"] == "measurement"
+        assert m_0db["coverage"] == {
+            "start_frame": 0,
+            "end_frame": frames_sine,
+            "sample_rate_hz": sr,
+        }
+        lufs_0 = m_0db["integrated_lufs"]
+        assert abs(lufs_0 - 0.0) <= 0.15, (
+            f"Expected 0 dBFS stereo 1 kHz sine integrated_lufs within 0.00 +- 0.15 LUFS (BS.1770-4 "
+            f"+0.691 dB K-weight @ 1 kHz) on {backend}, got {lufs_0:.4f} LUFS"
+        )
+        lufs_0dbfs_by_backend[backend] = lufs_0
+        assert math.isfinite(m_0db["max_momentary_lufs"])
+        assert math.isfinite(m_0db["max_short_term_lufs"])
+        assert 850.0 <= m_0db["spectral_centroid_hz"] <= 1150.0, (
+            f"Expected 1 kHz spectral centroid near 1000 Hz on {backend}, got {m_0db['spectral_centroid_hz']:.1f}"
+        )
+        assert m_0db["mean_spectral_flux"] >= 0.0
+
+        m_cal = measure_aural_buffers(sine_1k_cal, sine_1k_cal, sr, backend=backend)
+        lufs_cal = m_cal["integrated_lufs"]
+        assert abs(lufs_cal - (-0.691)) <= 0.15, (
+            f"Expected -0.691 dBFS stereo 1 kHz sine integrated_lufs within -0.691 +- 0.15 on {backend}, "
+            f"got {lufs_cal:.4f} LUFS"
+        )
+
+        m_tp = measure_aural_buffers(cos_fs4_45deg, cos_fs4_45deg, sr, backend=backend)
+        assert m_tp["evidence_kind"] == "measurement"
+        dbtp = m_tp["true_peak_dbtp"]
+        assert dbtp > 2.5, (
+            f"Expected +45 deg fs/4 cosine true_peak_dbtp > 2.5 dBTP on {backend}, got {dbtp:.3f} dBTP"
+        )
+        assert 0 <= m_tp["true_peak_frame"] < frames_tp
+        results[backend] = (lufs_cal, dbtp)
+
+    lufs_parity = max(
+        abs(results["rust"][0] - results["cpp"][0]),
+        abs(lufs_0dbfs_by_backend["rust"] - lufs_0dbfs_by_backend["cpp"]),
+    )
+    assert lufs_parity < 0.05, (
+        f"C++ vs Rust integrated_lufs diverged by {lufs_parity:.4f} LU (expected < 0.05 LU)"
+    )
+
+    # Also verify measure_aural_wav sub-range coverage & input_sha256
+    with tempfile.TemporaryDirectory() as tmp:
+        wav_p = Path(tmp) / "aural_sub.wav"
+        sub_sig = [0.5 * x for x in sine_1k_0dbfs[:48_000]]
+        _write_wav_stereo_pcm16_exclusive(wav_p, sub_sig, sub_sig, int(sr))
+        m_wav = measure_aural_wav(wav_p, start_frame=4800, end_frame=43_200, backend="rust")
+        assert m_wav["evidence_kind"] == "measurement"
+        assert m_wav["coverage"] == {
+            "start_frame": 4800,
+            "end_frame": 43_200,
+            "sample_rate_hz": sr,
+        }
+        assert len(m_wav["input_sha256"]) == 64
+
+    return results
+
+
+def test_stem_eq_mid_side_both_backends() -> dict[str, tuple[float, float]]:
+    """(n) extract_stem_mid_side_eq (dsplab_stem_eq/v1): Mid=440 Hz vs Side=1760 Hz > 40 dB isolation."""
+    sr = 48_000
+    frames = 48_000  # 1.0 s
+    comp_l: list[float] = []
+    comp_r: list[float] = []
+    for i in range(frames):
+        mid = 0.45 * math.sin(2.0 * math.pi * 440.0 * i / sr)
+        side = 0.45 * math.sin(2.0 * math.pi * 1760.0 * i / sr)
+        comp_l.append(mid + side)
+        comp_r.append(mid - side)
+
+    # Interior [4800 : 43200] = 38,400 frames = 0.8 s -> exact integer cycles for 440 Hz (352) & 1760 Hz (1408)
+    s0, s1 = 4800, 43_200
+    isolations: dict[str, tuple[float, float]] = {}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        comp_wav = tmp_dir / "composite_ms.wav"
+        _write_wav_stereo_pcm16_exclusive(comp_wav, comp_l, comp_r, sr)
+
+        for backend in ("rust", "cpp"):
+            existing = tmp_dir / f"stem_exists_{backend}.wav"
+            existing.write_bytes(b"KEEP")
+            raised = False
+            try:
+                extract_stem_mid_side_eq(comp_wav, existing, backend=backend)
+            except FileExistsError:
+                raised = True
+            assert raised, f"Expected FileExistsError in extract_stem_mid_side_eq ({backend})"
+
+            mid_wav = tmp_dir / f"mid_only_{backend}.wav"
+            rec_mid = extract_stem_mid_side_eq(
+                comp_wav,
+                mid_wav,
+                hp_hz=0.0,
+                lp_hz=900.0,
+                mid_gain=1.0,
+                side_gain=0.0,
+                backend=backend,
+            )
+            assert rec_mid["schema"] == "dsplab.stem-eq/v1"
+            assert rec_mid["profile"] == "dsplab_stem_eq/v1"
+            assert rec_mid["backend"] == backend
+            assert rec_mid["human_listening"] == "not_performed"
+            assert len(rec_mid["input_sha256"]) == 64 and len(rec_mid["output_sha256"]) == 64
+
+            ml, mr, msr = _read_wav_stereo_f32(mid_wav)
+            assert msr == sr and len(ml) == frames
+            _check_finite_and_stats(ml, mr)
+            mid_amp_440 = _dft_tone_amplitude(ml[s0:s1], float(sr), 440.0)
+            mid_amp_1760 = _dft_tone_amplitude(ml[s0:s1], float(sr), 1760.0)
+            mid_iso_db = 20.0 * math.log10(max(1e-12, mid_amp_440) / max(1e-12, mid_amp_1760))
+            assert mid_iso_db > 40.0, (
+                f"Expected Mid stem 440-vs-1760 Hz isolation > 40 dB on {backend}, got {mid_iso_db:.2f} dB"
+            )
+
+            side_wav = tmp_dir / f"side_only_{backend}.wav"
+            rec_side = extract_stem_mid_side_eq(
+                comp_wav,
+                side_wav,
+                hp_hz=900.0,
+                lp_hz=0.0,
+                mid_gain=0.0,
+                side_gain=1.0,
+                backend=backend,
+            )
+            assert rec_side["schema"] == "dsplab.stem-eq/v1"
+            sl, sr_buf, _ = _read_wav_stereo_f32(side_wav)
+            _check_finite_and_stats(sl, sr_buf)
+            side_amp_1760 = _dft_tone_amplitude(sl[s0:s1], float(sr), 1760.0)
+            side_amp_440 = _dft_tone_amplitude(sl[s0:s1], float(sr), 440.0)
+            side_iso_db = 20.0 * math.log10(max(1e-12, side_amp_1760) / max(1e-12, side_amp_440))
+            assert side_iso_db > 40.0, (
+                f"Expected Side stem 1760-vs-440 Hz isolation > 40 dB on {backend}, got {side_iso_db:.2f} dB"
+            )
+            isolations[backend] = (mid_iso_db, side_iso_db)
+
+    return isolations
+
+
 def main() -> None:
     sweep_diff = test_cpp_vs_rust_automated_cutoff_sweep_parity()
     peak, rms = test_render_engine_timed_chord_and_bounds()
@@ -773,6 +1216,10 @@ def main() -> None:
     sustain_stats = test_sustain_pedal_and_panic_both_backends()
     fx_stats = test_stereo_fx_engine_both_backends()
     sampler_stats = test_sample_zone_player_both_backends()
+    sinc_snrs = test_sinc_resample_wav_both_backends()
+    pvoc_freqs = test_pvoc_warp_wav_with_preroll_both_backends()
+    aural_stats = test_aural_measure_both_backends()
+    stem_iso = test_stem_eq_mid_side_both_backends()
 
     print("[PASS] Python DSP quality & cross-backend regression suite passed.")
     print(f"       (a) Automated cutoff/drive/Q sweep C++ vs Rust max diff = {sweep_diff:.2e}")
@@ -802,6 +1249,25 @@ def main() -> None:
     print(
         f"       (j) SampleZonePlayer [start,end) slice, choke group & 0% vel gain verified "
         f"(rust={sampler_stats['rust'][0]}f, cpp={sampler_stats['cpp'][0]}f)"
+    )
+    print(
+        f"       (k) dsplab_sinc/v1 44.1k->48k->44.1k WAV SNR verified "
+        f"(rust={sinc_snrs['rust']:.2f} dB, cpp={sinc_snrs['cpp']:.2f} dB)"
+    )
+    print(
+        f"       (l) dsplab_pvoc_transient/v1 pre-roll warp 440 Hz pitch preserved "
+        f"(rust={pvoc_freqs['rust'][0]:.1f}/{pvoc_freqs['rust'][1]:.1f} Hz, "
+        f"cpp={pvoc_freqs['cpp'][0]:.1f}/{pvoc_freqs['cpp'][1]:.1f} Hz)"
+    )
+    print(
+        f"       (m) dsplab_aural_measure/v1 BS.1770-4 & 4x True-Peak verified "
+        f"(LUFS: rust={aural_stats['rust'][0]:.3f}, cpp={aural_stats['cpp'][0]:.3f}; "
+        f"dBTP: rust=+{aural_stats['rust'][1]:.2f}, cpp=+{aural_stats['cpp'][1]:.2f})"
+    )
+    print(
+        f"       (n) dsplab_stem_eq/v1 Mid-Side zero-phase EQ isolation verified "
+        f"(Mid/Side dB: rust={stem_iso['rust'][0]:.1f}/{stem_iso['rust'][1]:.1f}, "
+        f"cpp={stem_iso['cpp'][0]:.1f}/{stem_iso['cpp'][1]:.1f})"
     )
 
 
