@@ -10,6 +10,7 @@ pub mod ladder_filter;
 pub mod lfo;
 pub mod mod_matrix;
 pub mod modulation_fx;
+pub mod musical_transport;
 pub mod offline_ops;
 pub mod oscillator;
 pub mod param_map;
@@ -43,6 +44,10 @@ pub use ladder_filter::LadderFilter;
 pub use lfo::SineLfo;
 pub use mod_matrix::{FixedModMatrix, ModDest, ModRoute, ModSource};
 pub use modulation_fx::{StereoChorus, StereoPhaser};
+pub use musical_transport::{
+    MusicalTransport, PatternNote, TransportState, ACCOMPANIMENT_CHANNEL, HUMAN_CHANNEL,
+    MAX_PATTERN_NOTES,
+};
 pub use offline_ops::{normalize_stereo_peak, zero_phase_filtfilt};
 pub use oscillator::{PolyBlepOscillator, Waveform};
 pub use param_map::{param_norm_to_phys, param_phys_to_norm, PARAM_COUNT};

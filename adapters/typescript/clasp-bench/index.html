@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DspLab Clasp Workbench — Voicing &amp; Pad-Kit Audition (Layer 3/4)</title>
+  <style>
+    :root {
+      --bg: #0c1017;
+      --card: #151b26;
+      --card-alt: #1b2231;
+      --border: #283246;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --teal: #2dd4bf;
+      --amber: #f59e0b;
+      --rose: #fb7185;
+      --emerald: #34d399;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 18px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .header, .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 18px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title { font-size: 18px; font-weight: 800; letter-spacing: 0.02em; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card-alt);
+      color: var(--muted);
+    }
+    .badge.ephemeral {
+      border-color: var(--amber);
+      color: var(--amber);
+      background: rgba(245, 158, 11, 0.12);
+    }
+    .badge.sealed {
+      border-color: var(--emerald);
+      color: var(--emerald);
+      background: rgba(52, 211, 153, 0.12);
+    }
+    .badge.sab {
+      border-color: var(--teal);
+      color: var(--teal);
+      background: rgba(45, 212, 191, 0.12);
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--cyan);
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    input[type="text"], input[type="number"], select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { width: 100%; min-height: 62px; resize: vertical; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .btn {
+      background: var(--cyan);
+      color: #07111a;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn.secondary {
+      background: var(--card-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      font-weight: 600;
+    }
+    .btn.secondary:hover:not(:disabled) { border-color: var(--cyan); }
+    .btn.amber { background: var(--amber); color: #1a1004; }
+    .btn.emerald { background: var(--emerald); color: #041b13; }
+    .candidates-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 12px;
+      margin-top: 10px;
+    }
+    .cand-card {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cand-card.baseline { border-color: #475569; }
+    .cand-card.selected-seal { border-color: var(--emerald); box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.35); }
+    .cand-title { font-size: 13px; font-weight: 700; display: flex; justify-content: space-between; gap: 6px; }
+    .metrics-box {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px;
+      text-align: center;
+    }
+    .metric-val { font-family: ui-monospace, monospace; font-size: 14px; font-weight: 700; color: var(--cyan); }
+    .metric-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .chord-list { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 860px) { .two-col { grid-template-columns: 1fr; } }
+    canvas {
+      width: 100%;
+      height: 86px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: block;
+    }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-size: 12px;
+    }
+    .kv-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .kv-val { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; margin-top: 2px; }
+    .receipt-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: ui-monospace, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 210px;
+      overflow: auto;
+    }
+    .receipt-box.err { border-color: var(--rose); color: #fecdd3; }
+    .receipt-box.ok { border-color: var(--emerald); color: #d1fae5; }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(52, 211, 153, 0.08);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <div class="title">CLASP VOICING &amp; PAD-KIT AUDITION WORKBENCH</div>
+        <div class="sub">Pocket Layer 3/4 Loopback Micro-App · Zero-Drift Coordinate Separation · Mandatory Offline Render Seal (`dsplab_reference/v1`)</div>
+      </div>
+      <div class="badges">
+        <span id="sab-badge" class="badge">SAB Scope: Idle</span>
+        <span id="caps-badge" class="badge">Capabilities: Probing...</span>
+      </div>
+    </div>
+
+    <!-- Stage 1: Deterministic Voicing Proposals -->
+    <div class="card">
+      <div class="section-head">
+        <h2>1. Chord Progression &amp; Bounded Voicing Candidates (`POST /api/clasp/voicings`)</h2>
+        <span class="badge">Zero Preference Claims · Geometric Voice-Leading Numbers Only</span>
+      </div>
+      <div class="row">
+        <label style="font-size:12px; color:var(--muted);">Progression:</label>
+        <input id="inp-progression" type="text" class="mono" style="flex:1; min-width:260px;" value="Dm9 -> G13 -> Cmaj9 -> A7alt" />
+        <label style="font-size:12px; color:var(--muted);">Tempo (BPM):</label>
+        <input id="inp-bpm" type="number" min="40" max="240" step="1" value="120" style="width:78px;" />
+        <label style="font-size:12px; color:var(--muted);">Backend:</label>
+        <select id="sel-backend">
+          <option value="rust" selected>rust (cdylib)</option>
+          <option value="cpp">cpp (C++20 shared)</option>
+        </select>
+        <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:5px;">
+          <input id="chk-padkit" type="checkbox" />
+          Include Pad-Kit Choke Slice Bus (0% vel gain, declared micro-fade)
+        </label>
+        <button id="btn-propose" class="btn">Propose Voicings</button>
+      </div>
+      <div id="candidates-container" class="candidates-grid"></div>
+    </div>
+
+    <div class="two-col">
+      <!-- Stage 2A: Ephemeral Live WASM Preview -->
+      <div class="card">
+        <div class="section-head">
+          <h2>2A. Zero-Latency Live WASM Audition (`AudioWorklet` + `SharedArrayBuffer`)</h2>
+          <span class="badge ephemeral">Ephemeral Live WASM Preview — Not Listening Evidence</span>
+        </div>
+        <div class="sub" style="margin-bottom:8px;">
+          Streams chord notes directly into <code>/web-demo/worklet.js</code> (`WasmPolySynth`, 128-frame quantum, lock-free `Atomics` ring buffer). Cannot be used to submit a listening verdict.
+        </div>
+        <canvas id="wasm-scope" width="480" height="86"></canvas>
+        <div class="row" style="margin-top:10px; justify-content:space-between;">
+          <span id="wasm-status" class="mono" style="font-size:11px; color:var(--amber);">AudioWorklet standby (click any candidate's "Audition Live WASM")</span>
+          <button id="btn-wasm-panic" class="btn secondary">Panic / Stop Live Preview</button>
+        </div>
+      </div>
+
+      <!-- Stage 2B: Sealed Offline Reference Render -->
+      <div class="card">
+        <div class="section-head">
+          <h2>2B. Sealed Offline Reference Render (`dsplab_reference/v1`)</h2>
+          <span class="badge sealed">Byte-Hashed Audio (`output_sha256`) + AURAL `measurement`</span>
+        </div>
+        <div id="seal-empty" class="sub">
+          Click <strong>Seal Offline Render</strong> on any candidate above to render a deterministic 16-bit PCM WAV on disk (`work_dir/renders/&lt;request_id&gt;.wav`), verify its SHA-256, and unlock human listening attribution.
+        </div>
+        <div id="seal-panel" style="display:none; flex-direction:column; gap:10px;">
+          <div class="kv-grid">
+            <div><div class="kv-lbl">Candidate</div><div id="sv-cand" class="kv-val">-</div></div>
+            <div><div class="kv-lbl">Frames / Rate</div><div id="sv-frames" class="kv-val">-</div></div>
+            <div><div class="kv-lbl">AURAL Integrated LUFS</div><div id="sv-lufs" class="kv-val">-</div></div>
+            <div><div class="kv-lbl">4x True-Peak / Centroid</div><div id="sv-dbtp" class="kv-val">-</div></div>
+            <div style="grid-column: 1 / -1;"><div class="kv-lbl">Verified output_sha256</div><div id="sv-sha" class="kv-val" style="color:var(--emerald);">-</div></div>
+          </div>
+          <audio id="sealed-audio" controls style="width:100%; height:36px;"></audio>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stage 3: Attributed Human Listening Report -->
+    <div class="card">
+      <div class="section-head">
+        <h2>3. Attributed Human Listening Report (`POST /api/clasp/listening-report`)</h2>
+        <span class="badge sealed">Requires Verified `render_sha256` · `actor_kind: "human"`</span>
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <label style="font-size:12px; color:var(--muted);">Interval Mode:</label>
+        <select id="sel-interval-mode">
+          <option value="whole" selected>Whole Render [0, total_frames)</option>
+          <option value="custom">Custom Seconds [start_sec, end_sec)</option>
+        </select>
+        <div id="custom-sec-wrap" class="row" style="display:none;">
+          <label style="font-size:12px; color:var(--muted);">Start (s):</label>
+          <input id="inp-start-sec" type="number" min="0" step="0.05" value="0.0" style="width:84px;" />
+          <label style="font-size:12px; color:var(--muted);">End (s):</label>
+          <input id="inp-end-sec" type="number" min="0.05" step="0.05" value="2.0" style="width:84px;" />
+        </div>
+        <span id="frame-span-readout" class="mono" style="font-size:11px; color:var(--cyan);">Frames: [0, 0)</span>
+      </div>
+
+      <div class="row" style="margin-bottom:10px;">
+        <label style="font-size:12px; color:var(--muted);">Listener Name (`actor`):</label>
+        <input id="inp-actor" type="text" placeholder="e.g. Ryan P." value="" style="width:190px;" />
+        <label style="font-size:12px; color:var(--muted);">Decision:</label>
+        <select id="sel-decision">
+          <option value="keep">keep</option>
+          <option value="revise">revise</option>
+          <option value="reject">reject</option>
+          <option value="no_addition">no_addition (prefer baseline)</option>
+        </select>
+        <span class="mono" style="font-size:11px; color:var(--muted);">actor_kind = "human"</span>
+      </div>
+
+      <div style="margin-bottom:10px;">
+        <textarea id="inp-note" placeholder="Listener observation on voice-leading, register balance, or attack transient..."></textarea>
+      </div>
+
+      <div class="row" style="justify-content:space-between;">
+        <label class="check-row">
+          <input id="chk-confirmed" type="checkbox" />
+          I listened to this interval of this sealed render
+        </label>
+        <button id="btn-submit-report" class="btn emerald">Save Attributed Human Listening Report</button>
+      </div>
+
+      <div id="report-receipt" class="receipt-box" style="margin-top:10px; display:none;"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    const SAB_RING_LEN = 1024;
+    let reqCounter = 1;
+    let currentVoicingBundle = null;
+    let currentSealedRender = null;
+
+    // Live WASM AudioWorklet state
+    let audioCtx = null;
+    let workletNode = null;
+    let analyser = null;
+    let sabRing = null;
+    let sabWriteIdx = null;
+    let liveTimers = [];
+
+    function nextRequestId(prefix) {
+      const ts = Date.now().toString(36);
+      const id = `${prefix}-${ts}-${reqCounter++}`;
+      return id;
+    }
+
+    async function apiGet(path) {
+      const res = await fetch(path, { headers: { "Accept": "application/json" } });
+      return { status: res.status, data: await res.json() };
+    }
+
+    async function apiPost(path, payload) {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      return { status: res.status, data: await res.json() };
+    }
+
+    function buildSyntheticPadKit(sampleRate, bodyBeats) {
+      const closedHat = [];
+      const openHat = [];
+      for (let i = 0; i < 1600; i++) {
+        closedHat.push(0.11 * Math.exp(-i / 280) * Math.sin((2 * Math.PI * 6200 * i) / sampleRate));
+      }
+      for (let i = 0; i < 5200; i++) {
+        openHat.push(0.09 * Math.exp(-i / 1700) * Math.sin((2 * Math.PI * 5300 * i) / sampleRate));
+      }
+      const pad_zones = [
+        {
+          midi_key: 42,
+          pcm_l: closedHat,
+          pcm_r: closedHat,
+          start_frame: 0,
+          end_frame: closedHat.length,
+          one_shot: true,
+          choke_group: 1,
+          velocity_sensitivity: 0.0,
+          fade_in_frames: 16,
+          fade_out_frames: 32,
+        },
+        {
+          midi_key: 46,
+          pcm_l: openHat,
+          pcm_r: openHat,
+          start_frame: 0,
+          end_frame: openHat.length,
+          one_shot: true,
+          choke_group: 1,
+          velocity_sensitivity: 0.0,
+          fade_in_frames: 16,
+          fade_out_frames: 48,
+        },
+      ];
+      const pad_triggers = [];
+      for (let qn = 0; qn < bodyBeats - 1e-6; qn += 1.0) {
+        pad_triggers.push({ midi_key: qn % 2 === 1 ? 46 : 42, start_qn: qn, velocity: 0.85 });
+        pad_triggers.push({ midi_key: 42, start_qn: qn + 0.5, velocity: 0.85 });
+      }
+      return { pad_zones, pad_triggers };
+    }
+
+    async function ensureLiveWasm() {
+      if (audioCtx) {
+        if (audioCtx.state === "suspended") await audioCtx.resume();
+        return true;
+      }
+      const statusEl = document.getElementById("wasm-status");
+      statusEl.textContent = "Loading /web-demo/pkg-web/dsp_wasm_bg.wasm...";
+      try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const wasmResp = await fetch("/web-demo/pkg-web/dsp_wasm_bg.wasm");
+        if (!wasmResp.ok) throw new Error(`WASM bundle HTTP ${wasmResp.status}`);
+        const wasmBytes = await wasmResp.arrayBuffer();
+        await audioCtx.audioWorklet.addModule("/web-demo/worklet.js");
+
+        const useSab = Boolean(window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined");
+        let sabScope = null;
+        const sabBadge = document.getElementById("sab-badge");
+        if (useSab) {
+          sabScope = new SharedArrayBuffer((SAB_RING_LEN + 1) * 4);
+          sabRing = new Float32Array(sabScope, 0, SAB_RING_LEN);
+          sabWriteIdx = new Int32Array(sabScope, SAB_RING_LEN * 4, 1);
+          sabBadge.textContent = "SAB Scope: Atomics SharedArrayBuffer";
+          sabBadge.className = "badge sab";
+        } else {
+          sabBadge.textContent = "SAB Scope: AnalyserNode Fallback";
+        }
+
+        workletNode = new AudioWorkletNode(audioCtx, "dsplab-synth-processor", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: { wasmBytes, sampleRate: audioCtx.sampleRate, sabScope },
+        });
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = SAB_RING_LEN;
+        workletNode.connect(analyser);
+        analyser.connect(audioCtx.destination);
+
+        // Configure gentle electric-piano voicing timbre for live audition
+        workletNode.port.postMessage({ type: "waveform", value: 1 });
+        workletNode.port.postMessage({ type: "cutoff", value: 1500 });
+        workletNode.port.postMessage({ type: "resonance", value: 0.9 });
+        workletNode.port.postMessage({ type: "reverbMix", value: 0.22 });
+        workletNode.port.postMessage({ type: "gain", value: 0.34 });
+
+        requestAnimationFrame(drawScope);
+        return true;
+      } catch (err) {
+        statusEl.textContent = `Live WASM unavailable (${err.message}); offline render seal remains active.`;
+        return false;
+      }
+    }
+
+    function stopLivePreview() {
+      for (const t of liveTimers) clearTimeout(t);
+      liveTimers = [];
+      if (workletNode) workletNode.port.postMessage({ type: "panic" });
+      document.getElementById("wasm-status").textContent = "Live WASM preview stopped (ephemeral).";
+    }
+
+    async function auditionCandidateLive(cand) {
+      stopLivePreview();
+      const ok = await ensureLiveWasm();
+      if (!ok || !workletNode) return;
+
+      const bpm = Math.max(40, Math.min(240, Number(document.getElementById("inp-bpm").value) || 120));
+      const msPerQn = 60000 / bpm;
+      document.getElementById("wasm-status").textContent =
+        `Auditioning LIVE WASM: ${cand.label} @ ${bpm} BPM (Ephemeral — Not Evidence)`;
+
+      for (const n of cand.notes) {
+        const onMs = Math.max(0, n.start_qn * msPerQn);
+        const offMs = Math.max(onMs + 40, (n.start_qn + n.duration_qn) * msPerQn);
+        liveTimers.push(
+          setTimeout(() => {
+            workletNode.port.postMessage({ type: "noteOn", note: n.note, velocity: n.velocity ?? 0.78 });
+          }, onMs),
+        );
+        liveTimers.push(
+          setTimeout(() => {
+            workletNode.port.postMessage({ type: "noteOff", note: n.note });
+          }, offMs),
+        );
+      }
+    }
+
+    function drawScope() {
+      const canvas = document.getElementById("wasm-scope");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.fillStyle = "#0c1017";
+      ctx.fillRect(0, 0, w, h);
+
+      const samples = new Float32Array(SAB_RING_LEN);
+      if (sabRing && sabWriteIdx) {
+        const head = Atomics.load(sabWriteIdx, 0);
+        for (let i = 0; i < SAB_RING_LEN; i++) {
+          samples[i] = sabRing[(head + i) & (SAB_RING_LEN - 1)];
+        }
+      } else if (analyser) {
+        analyser.getFloatTimeDomainData(samples);
+      }
+
+      ctx.strokeStyle = "#2dd4bf";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = 0; i < SAB_RING_LEN; i++) {
+        const x = (i / (SAB_RING_LEN - 1)) * w;
+        const y = (0.5 - 0.42 * Math.max(-1, Math.min(1, samples[i]))) * h;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      requestAnimationFrame(drawScope);
+    }
+
+    function computeSelectedFrameInterval() {
+      if (!currentSealedRender) return { start_frame: 0, end_frame: 0 };
+      const total = currentSealedRender.total_frames;
+      const sr = currentSealedRender.sample_rate;
+      const mode = document.getElementById("sel-interval-mode").value;
+      if (mode === "whole") {
+        return { start_frame: 0, end_frame: total };
+      }
+      const sSec = Math.max(0, Number(document.getElementById("inp-start-sec").value) || 0);
+      const eSec = Math.max(0, Number(document.getElementById("inp-end-sec").value) || 0);
+      return {
+        start_frame: Math.round(sSec * sr),
+        end_frame: Math.min(total, Math.round(eSec * sr)),
+      };
+    }
+
+    function refreshIntervalReadout() {
+      const mode = document.getElementById("sel-interval-mode").value;
+      document.getElementById("custom-sec-wrap").style.display = mode === "custom" ? "flex" : "none";
+      const { start_frame, end_frame } = computeSelectedFrameInterval();
+      const sr = currentSealedRender?.sample_rate || 48000;
+      document.getElementById("frame-span-readout").textContent =
+        `Frames: [${start_frame}, ${end_frame}) @ ${sr} Hz`;
+    }
+
+    async function sealCandidateRender(cand) {
+      const bpm = Math.max(40, Math.min(240, Number(document.getElementById("inp-bpm").value) || 120));
+      const backend = document.getElementById("sel-backend").value;
+      const bodyBeats = currentVoicingBundle?.body_beats || 8.0;
+      const payload = {
+        request_id: nextRequestId(`seal-${cand.candidate_id}`),
+        candidate_id: cand.candidate_id,
+        notes: cand.notes,
+        body_beats: bodyBeats,
+        tail_sec: 1.0,
+        tempo_bpm: bpm,
+        sample_rate: 48000,
+        backend,
+      };
+      if (document.getElementById("chk-padkit").checked) {
+        const kit = buildSyntheticPadKit(48000, bodyBeats);
+        payload.pad_zones = kit.pad_zones;
+        payload.pad_triggers = kit.pad_triggers;
+      }
+
+      const { data } = await apiPost("/api/clasp/seal-render", payload);
+      const receiptEl = document.getElementById("report-receipt");
+      if (data.schema === "dsplab.error/v1") {
+        receiptEl.style.display = "block";
+        receiptEl.className = "receipt-box err";
+        receiptEl.textContent = JSON.stringify(data, null, 2);
+        return;
+      }
+
+      currentSealedRender = data;
+      document.getElementById("chk-confirmed").checked = false;
+      document.getElementById("seal-empty").style.display = "none";
+      document.getElementById("seal-panel").style.display = "flex";
+      document.getElementById("sv-cand").textContent = `${data.candidate_id} (${data.backend})`;
+      document.getElementById("sv-frames").textContent = `${data.total_frames} frames @ ${data.sample_rate} Hz`;
+      const m = data.measurement || {};
+      document.getElementById("sv-lufs").textContent =
+        typeof m.integrated_lufs === "number" ? `${m.integrated_lufs.toFixed(2)} LUFS` : "-";
+      document.getElementById("sv-dbtp").textContent =
+        typeof m.true_peak_dbtp === "number"
+          ? `${m.true_peak_dbtp.toFixed(2)} dBTP · ${Math.round(m.spectral_centroid_hz || 0)} Hz`
+          : "-";
+      document.getElementById("sv-sha").textContent = data.output_sha256;
+
+      const audioEl = document.getElementById("sealed-audio");
+      audioEl.src = data.render_url;
+      audioEl.load();
+
+      document.querySelectorAll(".cand-card").forEach((el) => {
+        el.classList.toggle("selected-seal", el.dataset.cid === cand.candidate_id);
+      });
+      refreshIntervalReadout();
+    }
+
+    function renderCandidatesUI(bundle) {
+      const container = document.getElementById("candidates-container");
+      container.innerHTML = "";
+      for (const cand of bundle.candidates) {
+        const card = document.createElement("div");
+        card.className = `cand-card${cand.is_baseline ? " baseline" : ""}`;
+        card.dataset.cid = cand.candidate_id;
+
+        const chordLines = cand.chords
+          .map((c) => `${c.symbol.padEnd(7, " ")} [${c.note_names.join(" ")}]`)
+          .join("\n");
+
+        card.innerHTML = `
+          <div class="cand-title">
+            <span>${cand.label}</span>
+            <span class="mono" style="font-size:10px; color:var(--muted);">${cand.is_baseline ? "BASELINE" : "PROFILE"}</span>
+          </div>
+          <div style="font-size:11px; color:var(--muted); min-height:30px;">${cand.geometry}</div>
+          <div class="metrics-box">
+            <div>
+              <div class="metric-val">${cand.metrics.total_semitone_motion}</div>
+              <div class="metric-lbl">Motion (st)</div>
+            </div>
+            <div>
+              <div class="metric-val">${cand.metrics.common_tones}</div>
+              <div class="metric-lbl">Common</div>
+            </div>
+            <div>
+              <div class="metric-val">${cand.metrics.register_span_semis}</div>
+              <div class="metric-lbl">Span (st)</div>
+            </div>
+          </div>
+          <pre class="chord-list" style="margin:0;">${chordLines}</pre>
+          <div style="display:flex; gap:6px; margin-top:auto; padding-top:4px;">
+            <button class="btn amber" style="flex:1; padding:6px 8px; font-size:11px;" data-act="wasm">▶ Live WASM</button>
+            <button class="btn secondary" style="flex:1; padding:6px 8px; font-size:11px;" data-act="seal">🔒 Seal WAV</button>
+          </div>
+        `;
+        card.querySelector('[data-act="wasm"]').addEventListener("click", () => auditionCandidateLive(cand));
+        card.querySelector('[data-act="seal"]').addEventListener("click", () => sealCandidateRender(cand));
+        container.appendChild(card);
+      }
+    }
+
+    async function loadVoicings() {
+      const progression = document.getElementById("inp-progression").value.trim();
+      const backend = document.getElementById("sel-backend").value;
+      const { data } = await apiPost("/api/clasp/voicings", {
+        request_id: nextRequestId("voicings"),
+        progression,
+        backend,
+      });
+      const receiptEl = document.getElementById("report-receipt");
+      if (data.schema === "dsplab.error/v1") {
+        receiptEl.style.display = "block";
+        receiptEl.className = "receipt-box err";
+        receiptEl.textContent = JSON.stringify(data, null, 2);
+        return;
+      }
+      currentVoicingBundle = data;
+      renderCandidatesUI(data);
+    }
+
+    async function submitReport() {
+      const { start_frame, end_frame } = computeSelectedFrameInterval();
+      const payload = {
+        request_id: nextRequestId("report"),
+        render_sha256: currentSealedRender ? currentSealedRender.output_sha256 : "",
+        actor: document.getElementById("inp-actor").value,
+        actor_kind: "human",
+        confirmed_listened: document.getElementById("chk-confirmed").checked,
+        start_frame,
+        end_frame,
+        decision: document.getElementById("sel-decision").value,
+        note: document.getElementById("inp-note").value,
+      };
+      const { data } = await apiPost("/api/clasp/listening-report", payload);
+      const receiptEl = document.getElementById("report-receipt");
+      receiptEl.style.display = "block";
+      if (data.schema === "dsplab.error/v1") {
+        receiptEl.className = "receipt-box err";
+      } else {
+        receiptEl.className = "receipt-box ok";
+      }
+      receiptEl.textContent = JSON.stringify(data, null, 2);
+    }
+
+    document.getElementById("btn-propose").addEventListener("click", loadVoicings);
+    document.getElementById("btn-wasm-panic").addEventListener("click", stopLivePreview);
+    document.getElementById("sel-interval-mode").addEventListener("change", refreshIntervalReadout);
+    document.getElementById("inp-start-sec").addEventListener("input", refreshIntervalReadout);
+    document.getElementById("inp-end-sec").addEventListener("input", refreshIntervalReadout);
+    document.getElementById("btn-submit-report").addEventListener("click", submitReport);
+
+    (async function init() {
+      if (window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined") {
+        const b = document.getElementById("sab-badge");
+        b.textContent = "COOP/COEP: crossOriginIsolated = true";
+        b.className = "badge sab";
+      }
+      try {
+        const { data } = await apiGet("/api/clasp/capabilities");
+        const rustOk = data?.backends?.rust?.wave6_ready;
+        const cppOk = data?.backends?.cpp?.wave6_ready;
+        const w7Ok = data?.wave7_ready;
+        const cb = document.getElementById("caps-badge");
+        cb.textContent = `Backends: rust=${rustOk ? "ready" : "off"} · cpp=${cppOk ? "ready" : "off"} · E9=${w7Ok ? "ready" : "building"}`;
+        cb.className = "badge sealed";
+      } catch (_e) {
+        document.getElementById("caps-badge").textContent = "Capabilities: offline";
+      }
+      await loadVoicings();
+    })();
+  </script>
+</body>
+</html>

@@ -15,6 +15,7 @@
 #include "dsplab/ladder_filter.hpp"
 #include "dsplab/mod_matrix.hpp"
 #include "dsplab/modulation_fx.hpp"
+#include "dsplab/musical_transport.hpp"
 #include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/oversampler.hpp"
@@ -1731,6 +1732,290 @@ void testWave6GlassBoxGatesE3ToE7() {
   }
 }
 
+void testWave7MusicalTransportAndGateE9() {
+  constexpr double kSr = 48000.0;
+  constexpr double kTwoPi = 6.28318530717958647692;
+
+  auto measureToneAmp = [&](const std::vector<float>& sig, size_t startFrame, size_t endFrame, double freqHz) {
+    const double omega = kTwoPi * freqHz / kSr;
+    const double invN = 1.0 / static_cast<double>(std::max<size_t>(1, endFrame - startFrame));
+    double re = 0.0;
+    double im = 0.0;
+    for (size_t i = startFrame; i < endFrame; ++i) {
+      const double w = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i - startFrame) * invN));
+      const double ang = omega * static_cast<double>(i);
+      re += static_cast<double>(sig[i]) * w * std::cos(ang);
+      im -= static_cast<double>(sig[i]) * w * std::sin(ang);
+    }
+    return 4.0 * std::hypot(re, im) * invN;
+  };
+
+  // ---- 1. Zero Rational Clock Drift across 1 Hour (172,800,000 frames @ 48 kHz, 120.0 BPM) ----
+  {
+    dsplab_transport_t* t = dsplab_transport_create(kSr, 4096);
+    check(t != nullptr, "Wave 7: dsplab_transport_create failed");
+    dsplab_transport_set_tempo(t, 120.0, 4);
+
+    // Reject invalid pattern definitions cleanly
+    dsplab_pattern_note_t dummyNote{0, 1000, 60, 0.8f};
+    check(dsplab_transport_stage_pattern(t, 99, 0, &dummyNote, 1, 0) < 0,
+          "Wave 7: stage_pattern must reject length_milli_qn <= 0");
+    check(dsplab_transport_stage_pattern(t, 99, 4000, &dummyNote, 33, 0) < 0,
+          "Wave 7: stage_pattern must reject num_notes > 32");
+
+    // Step irregular prime + audio blocks first, then clock-only blocks to 172,800,000 total frames (3600 sec)
+    constexpr uint64_t kOneHourFrames = 172800000ULL;
+    std::vector<float> scratchL(513, 0.0f), scratchR(513, 0.0f);
+    uint64_t done = 0;
+    for (int i = 0; i < 64; ++i) {
+      const size_t step = (i % 2 == 0) ? 257 : 513;
+      dsplab_transport_process(t, scratchL.data(), scratchR.data(), step);
+      done += step;
+    }
+    while (done < kOneHourFrames) {
+      const size_t step = static_cast<size_t>(std::min<uint64_t>(kOneHourFrames - done, 1000000ULL));
+      dsplab_transport_process(t, nullptr, nullptr, step);
+      done += step;
+    }
+
+    dsplab_transport_state_t st{};
+    dsplab_transport_get_state(t, &st);
+    check(st.hardware_frames == kOneHourFrames,
+          "Wave 7: expected 172,800,000 hardware_frames, got " + std::to_string(st.hardware_frames));
+    check(st.arrangement_milli_qn == 7200000LL,
+          "Wave 7: zero-drift clock expected exact 7,200,000 milli_qn after 1 hour, got " +
+              std::to_string(st.arrangement_milli_qn));
+    check(st.current_bar == 1800,
+          "Wave 7: expected exact current_bar == 1800 after 1 hour @ 120 BPM 4/4, got " +
+              std::to_string(st.current_bar));
+    dsplab_transport_destroy(t);
+
+    // Also verify non-integer-beat-frame tempo: 128.0 BPM @ 44,100 Hz for 1 hour (158,760,000 frames -> 7,680,000 milli_qn)
+    dsplab_transport_t* t44 = dsplab_transport_create(44100.0, 1024);
+    dsplab_transport_set_tempo(t44, 128.0, 4);
+    constexpr uint64_t kHour44 = 158760000ULL;
+    uint64_t done44 = 0;
+    while (done44 < kHour44) {
+      const size_t step = static_cast<size_t>(std::min<uint64_t>(kHour44 - done44, 99991ULL));
+      dsplab_transport_process(t44, nullptr, nullptr, step);
+      done44 += step;
+    }
+    dsplab_transport_state_t st44{};
+    dsplab_transport_get_state(t44, &st44);
+    check(st44.hardware_frames == kHour44 && st44.arrangement_milli_qn == 7680000LL && st44.current_bar == 1920,
+          "Wave 7: 128 BPM @ 44.1 kHz 1-hour rational clock drifted: milli_qn=" +
+              std::to_string(st44.arrangement_milli_qn));
+    dsplab_transport_destroy(t44);
+  }
+
+  // ---- 2. Mid-Block Bar-Quantized Pattern Handoff @ Exact Frame 96,000 with Prime 257-Frame Blocks ----
+  {
+    // Pattern 1: C3 (MIDI 48, 130.8128 Hz), Pattern 2: F#5 (MIDI 78, 739.9888 Hz — irrational 4*sqrt(2) ratio to C3!)
+    const dsplab_pattern_note_t pat1Note{0, 3500, 48, 0.85f};
+    const dsplab_pattern_note_t pat2Note{0, 3500, 78, 0.85f};
+    constexpr size_t kTotalFrames = 104000; // crosses Bar 2 boundary at exact frame 96,000
+
+    auto renderWithBlockSize = [&](size_t blockSize, bool inspectMidBlockState) {
+      dsplab_transport_t* t = dsplab_transport_create(kSr, 1024);
+      dsplab_transport_set_tempo(t, 120.0, 4);
+      // Reduce release & delay so spectral separation across the bar boundary is razor-sharp
+      // (while using pure public C ABI for transport commands)
+      check(dsplab_transport_stage_pattern(t, 1u, 4000, &pat1Note, 1, 1) == 0,
+            "Wave 7: stage_pattern 1 failed");
+      check(dsplab_transport_stage_pattern(t, 2u, 4000, &pat2Note, 1, 1) == 0,
+            "Wave 7: stage_pattern 2 failed");
+
+      dsplab_transport_state_t stInit{};
+      dsplab_transport_get_state(t, &stInit);
+      check(stInit.active_pattern_id == 1u && stInit.pending_pattern_id == 2u,
+            "Wave 7: initial active/pending pattern IDs must be 1 and 2");
+
+      std::vector<float> outL(kTotalFrames, 0.0f), outR(kTotalFrames, 0.0f);
+      size_t pos = 0;
+      while (pos < kTotalFrames) {
+        const size_t n = std::min(blockSize, kTotalFrames - pos);
+        if (inspectMidBlockState && pos + n > 96000 && pos < 96000) {
+          // Block [95861, 96118) straddles exact bar boundary 96,000!
+          dsplab_transport_state_t stBefore{};
+          dsplab_transport_get_state(t, &stBefore);
+          check(stBefore.current_bar == 0 && stBefore.active_pattern_id == 1u && stBefore.pending_pattern_id == 2u,
+                "Wave 7: pre-boundary block must still report bar 0 & active pattern 1");
+        }
+        dsplab_transport_process(t, outL.data() + pos, outR.data() + pos, n);
+        if (inspectMidBlockState && pos < 96000 && pos + n >= 96000) {
+          dsplab_transport_state_t stAfter{};
+          dsplab_transport_get_state(t, &stAfter);
+          check(stAfter.current_bar == 1 && stAfter.active_pattern_id == 2u && stAfter.pending_pattern_id == 0u,
+                "Wave 7: post-boundary block must report bar 1, active pattern 2, pending 0");
+        }
+        pos += n;
+      }
+      dsplab_transport_destroy(t);
+      return std::pair{outL, outR};
+    };
+
+    auto [l257, r257] = renderWithBlockSize(257, true);
+    auto [l500, r500] = renderWithBlockSize(500, false); // 96,000 is an exact multiple of 500
+    auto [l1, r1] = renderWithBlockSize(1, false);       // 1-sample reference
+
+    float maxDiff257Vs1 = 0.0f;
+    float maxDiff257Vs500 = 0.0f;
+    for (size_t i = 0; i < kTotalFrames; ++i) {
+      check(std::isfinite(l257[i]) && std::isfinite(r257[i]), "Wave 7: non-finite sample in transport render");
+      maxDiff257Vs1 = std::max({maxDiff257Vs1, std::fabs(l257[i] - l1[i]), std::fabs(r257[i] - r1[i])});
+      maxDiff257Vs500 = std::max({maxDiff257Vs500, std::fabs(l257[i] - l500[i]), std::fabs(r257[i] - r500[i])});
+    }
+    check(maxDiff257Vs1 == 0.0f && maxDiff257Vs500 == 0.0f,
+          "Wave 7: mid-block 257-frame bar handoff must be bit-identical to 1-frame & 500-frame renders, diff=" +
+              std::to_string(maxDiff257Vs1));
+
+    const double fC3 = 440.0 * std::pow(2.0, (48.0 - 69.0) / 12.0);
+    const double fFs5 = 440.0 * std::pow(2.0, (78.0 - 69.0) / 12.0);
+    // Pattern 1 note ended at 3500 milli_qn (frame 84,000); Pattern 2 F#5 MUST NOT start before frame 96,000!
+    const double fs5Before96k = measureToneAmp(l257, 90000, 96000, fFs5);
+    const double c3Bar1 = measureToneAmp(l257, 4000, 12000, fC3);
+    const double fs5After96k = measureToneAmp(l257, 96500, 102500, fFs5);
+    check(c3Bar1 > 0.04, "Wave 7: Pattern 1 C3 must sound during bar 0, amp=" + std::to_string(c3Bar1));
+    check(fs5Before96k < 5.0e-4,
+          "Wave 7: Pattern 2 F#5 must not leak before exact bar boundary frame 96,000, amp=" +
+              std::to_string(fs5Before96k));
+    check(fs5After96k > 0.03,
+          "Wave 7: Pattern 2 F#5 must trigger at bar boundary frame 96,000, amp=" + std::to_string(fs5After96k));
+  }
+
+  // ---- 3. Human Takeover Mutes Channel-1 Accompaniment While Keeping Channel-0 Human Chord Audible ----
+  {
+    dsplab::MusicalTransport tr;
+    tr.prepare(kSr, 256);
+    dsplab::SynthParams sp = tr.synth().params();
+    sp.delayMix = 0.0f;
+    sp.releaseSec = 0.02f; // fast 20 ms release (960 frames) so muted ch-1 accompaniment decays rapidly
+    sp.lfoDepth = 0.0f;
+    sp.filterEnvAmount = 0.0f;
+    sp.cutoffHz = 5000.0f;
+    tr.synth().setParams(sp);
+    tr.synth().reset();
+    tr.setTempo(120.0, 4);
+
+    // Accompaniment plays F#5 (MIDI 78, non-harmonic to C-major triad) + repeated 16th triggers
+    const std::array<dsplab::PatternNote, 4> accompNotes = {{
+        {0, 200, 78, 0.85f},
+        {250, 200, 78, 0.85f},
+        {500, 200, 78, 0.85f},
+        {750, 200, 78, 0.85f},
+    }};
+    check(tr.stagePattern(10u, 1000, accompNotes.data(), accompNotes.size(), false) == 0,
+          "Wave 7: stagePattern accompaniment failed");
+
+    // Human plays C3 major triad (48, 52, 55) on channel 0
+    tr.humanNoteOn(48, 0.85f);
+    tr.humanNoteOn(52, 0.80f);
+    tr.humanNoteOn(55, 0.80f);
+
+    std::vector<float> preL(3000), preR(3000);
+    tr.process(preL.data(), preR.data(), preL.size());
+
+    const double fC3 = 440.0 * std::pow(2.0, (48.0 - 69.0) / 12.0);
+    const double fE3 = 440.0 * std::pow(2.0, (52.0 - 69.0) / 12.0);
+    const double fFs5 = 440.0 * std::pow(2.0, (78.0 - 69.0) / 12.0);
+    const double preHumanAmp = measureToneAmp(preL, 1000, 3000, fC3) + measureToneAmp(preL, 1000, 3000, fE3);
+    const double preAccompAmp = measureToneAmp(preL, 1000, 3000, fFs5);
+    check(preHumanAmp > 0.08 && preAccompAmp > 0.04,
+          "Wave 7: both human chord and accompaniment should be audible before takeover");
+
+    // Engage human takeover -> releases ch 1 immediately and suppresses upcoming ch-1 16th triggers!
+    tr.setHumanTakeover(true);
+    check(tr.state().humanTakeoverActive == 1, "Wave 7: humanTakeoverActive state must be 1");
+
+    // Advance 12,000 frames (crosses multiple 250-milli_qn pattern trigger points at 6,000 & 12,000 frames!)
+    std::vector<float> postL(12000), postR(12000);
+    tr.process(postL.data(), postR.data(), postL.size());
+
+    const double postHumanAmp = measureToneAmp(postL, 3000, 11000, fC3) + measureToneAmp(postL, 3000, 11000, fE3);
+    const double postAccompAmp = measureToneAmp(postL, 3000, 11000, fFs5);
+    check(postHumanAmp > 0.08,
+          "Wave 7: human chord on channel 0 must remain audible during human takeover, amp=" +
+              std::to_string(postHumanAmp));
+    check(postAccompAmp < 1.0e-3,
+          "Wave 7: accompaniment on channel 1 must be muted & suppressed during human takeover, amp=" +
+              std::to_string(postAccompAmp));
+  }
+
+  // ---- 4. Gate E9 Fault-Injected XRUN Overload Recovery (notifyOverload(1024)) & panic() ----
+  {
+    dsplab_transport_t* t = dsplab_transport_create(kSr, 512);
+    dsplab_transport_set_tempo(t, 120.0, 4);
+
+    const dsplab_pattern_note_t pat[2] = {
+        {0, 2000, 60, 0.9f},
+        {2000, 2000, 67, 0.9f},
+    };
+    check(dsplab_transport_stage_pattern(t, 7u, 4000, pat, 2, 0) == 0,
+          "Gate E9: stage_pattern failed");
+    dsplab_transport_human_note_on(t, 48, 0.85f);
+
+    // Render 4,096 frames so voices & delay lines carry non-trivial energy
+    std::vector<float> preL(4096), preR(4096);
+    dsplab_transport_process(t, preL.data(), preR.data(), preL.size());
+
+    float lastPreL = preL.back();
+    float lastPreR = preR.back();
+    for (int step = 0; step < 128 && std::fabs(lastPreL) < 0.06f; ++step) {
+      dsplab_transport_process(t, &lastPreL, &lastPreR, 1);
+    }
+    dsplab_transport_state_t stPre{};
+    dsplab_transport_get_state(t, &stPre);
+
+    // Inject synthetic 1024-frame callback XRUN / overload (>= 512 triggers click-free seekFlush!)
+    dsplab_transport_notify_overload(t, 1024u);
+
+    dsplab_transport_state_t stPost{};
+    dsplab_transport_get_state(t, &stPost);
+    check(stPost.hardware_frames == stPre.hardware_frames + 1024ULL,
+          "Gate E9: notifyOverload(1024) must advance hardware_frames by exact 1024");
+    const int64_t expectedMilliQn = static_cast<int64_t>((stPost.hardware_frames * 120000ULL) / (60ULL * 48000ULL));
+    check(stPost.arrangement_milli_qn == expectedMilliQn,
+          "Gate E9: notifyOverload(1024) must preserve exact rational bar phase, expected " +
+              std::to_string(expectedMilliQn) + " got " + std::to_string(stPost.arrangement_milli_qn));
+    check(stPost.overload_recoveries == 1u,
+          "Gate E9: overload_recoveries must increment to 1");
+
+    std::vector<float> recL(512), recR(512);
+    dsplab_transport_process(t, recL.data(), recR.data(), recL.size());
+    for (size_t i = 0; i < recL.size(); ++i) {
+      check(std::isfinite(recL[i]) && std::isfinite(recR[i]), "Gate E9: recovery output non-finite");
+    }
+    // Click-free ~3 ms seekFlush ramp starts smoothly from lastPreL and reaches exact 0.0f after ~144 frames
+    check(std::fabs(recL[0] - lastPreL) < 0.02f,
+          "Gate E9: notifyOverload(1024) seekFlush must prevent step discontinuity, jump=" +
+              std::to_string(std::fabs(recL[0] - lastPreL)));
+    float tailAfterRamp = 0.0f;
+    for (size_t i = 200; i < recL.size(); ++i) {
+      tailAfterRamp = std::max({tailAfterRamp, std::fabs(recL[i]), std::fabs(recR[i])});
+    }
+    check(tailAfterRamp == 0.0f,
+          "Gate E9: post-overload seekFlush tail must reach exact zero before next onset, got " +
+              std::to_string(tailAfterRamp));
+
+    // Re-excite human notes, then verify panic() immediately zeroes sample 0!
+    dsplab_transport_human_note_on(t, 55, 1.0f);
+    dsplab_transport_human_note_on(t, 62, 1.0f);
+    dsplab_transport_process(t, recL.data(), recR.data(), recL.size());
+    dsplab_transport_panic(t);
+
+    std::vector<float> panicL(256, 1.0f), panicR(256, 1.0f);
+    dsplab_transport_process(t, panicL.data(), panicR.data(), panicL.size());
+    float panicPeak = 0.0f;
+    for (size_t i = 0; i < panicL.size(); ++i) {
+      panicPeak = std::max({panicPeak, std::fabs(panicL[i]), std::fabs(panicR[i])});
+    }
+    check(panicPeak == 0.0f,
+          "Gate E9: dsplab_transport_panic must immediately zero output, peak=" + std::to_string(panicPeak));
+
+    dsplab_transport_destroy(t);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1759,6 +2044,7 @@ int main() {
   testTransientPhaseVocoder();
   testAuralMeasureAndStemEq();
   testWave6GlassBoxGatesE3ToE7();
+  testWave7MusicalTransportAndGateE9();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

@@ -5,6 +5,7 @@
 #include "dsplab/aural_measure.hpp"
 #include "dsplab/c_api.h"
 #include "dsplab/fx_processor.hpp"
+#include "dsplab/musical_transport.hpp"
 #include "dsplab/param_map.hpp"
 #include "dsplab/phase_vocoder.hpp"
 #include "dsplab/poly_synth.hpp"
@@ -21,6 +22,28 @@ static_assert(offsetof(dsplab_scheduled_event_t, f0) == offsetof(dsplab::Schedul
 static_assert(offsetof(dsplab_scheduled_event_t, f1) == offsetof(dsplab::ScheduledEvent, f1));
 static_assert(offsetof(dsplab_scheduled_event_t, f2) == offsetof(dsplab::ScheduledEvent, f2));
 
+static_assert(sizeof(dsplab_pattern_note_t) == sizeof(dsplab::PatternNote),
+              "PatternNote C/C++ ABI size mismatch");
+static_assert(offsetof(dsplab_pattern_note_t, start_milli_qn) == offsetof(dsplab::PatternNote, startMilliQn));
+static_assert(offsetof(dsplab_pattern_note_t, duration_milli_qn) == offsetof(dsplab::PatternNote, durationMilliQn));
+static_assert(offsetof(dsplab_pattern_note_t, midi_note) == offsetof(dsplab::PatternNote, midiNote));
+static_assert(offsetof(dsplab_pattern_note_t, velocity) == offsetof(dsplab::PatternNote, velocity));
+
+static_assert(sizeof(dsplab_transport_state_t) == sizeof(dsplab::TransportState),
+              "TransportState C/C++ ABI size mismatch");
+static_assert(offsetof(dsplab_transport_state_t, hardware_frames) == offsetof(dsplab::TransportState, hardwareFrames));
+static_assert(offsetof(dsplab_transport_state_t, arrangement_milli_qn) ==
+              offsetof(dsplab::TransportState, arrangementMilliQn));
+static_assert(offsetof(dsplab_transport_state_t, current_bar) == offsetof(dsplab::TransportState, currentBar));
+static_assert(offsetof(dsplab_transport_state_t, active_pattern_id) ==
+              offsetof(dsplab::TransportState, activePatternId));
+static_assert(offsetof(dsplab_transport_state_t, pending_pattern_id) ==
+              offsetof(dsplab::TransportState, pendingPatternId));
+static_assert(offsetof(dsplab_transport_state_t, overload_recoveries) ==
+              offsetof(dsplab::TransportState, overloadRecoveries));
+static_assert(offsetof(dsplab_transport_state_t, human_takeover_active) ==
+              offsetof(dsplab::TransportState, humanTakeoverActive));
+
 struct dsplab_synth {
   dsplab::PolySynth impl;
 };
@@ -31,6 +54,10 @@ struct dsplab_fx {
 
 struct dsplab_sampler {
   dsplab::SampleZoneEngine impl;
+};
+
+struct dsplab_transport {
+  dsplab::MusicalTransport impl;
 };
 
 extern "C" {
@@ -316,6 +343,93 @@ void dsplab_fx_set_bypass_mask(dsplab_fx_t* fx, uint32_t bypass_mask) {
 
 uint32_t dsplab_fx_get_bypass_mask(const dsplab_fx_t* fx) {
   return fx ? fx->impl.getBypassMask() : 0u;
+}
+
+/* ---- Wave 7 Dual-Clock Musical Transport & Post-v1 Gate E9 Qualification Engine ---- */
+
+dsplab_transport_t* dsplab_transport_create(double sample_rate, size_t max_block_size) {
+  auto* t = new (std::nothrow) dsplab_transport();
+  if (t) {
+    t->impl.prepare(sample_rate, max_block_size);
+  }
+  return t;
+}
+
+void dsplab_transport_destroy(dsplab_transport_t* t) {
+  delete t;
+}
+
+void dsplab_transport_reset(dsplab_transport_t* t) {
+  if (t) {
+    t->impl.reset();
+  }
+}
+
+void dsplab_transport_set_tempo(dsplab_transport_t* t, double bpm, int32_t beats_per_bar) {
+  if (t) {
+    t->impl.setTempo(bpm, beats_per_bar);
+  }
+}
+
+int32_t dsplab_transport_stage_pattern(dsplab_transport_t* t,
+                                       uint32_t pattern_id,
+                                       int64_t length_milli_qn,
+                                       const dsplab_pattern_note_t* notes,
+                                       size_t num_notes,
+                                       int32_t quantize_to_bar) {
+  if (!t) {
+    return -1;
+  }
+  const auto* cppNotes = reinterpret_cast<const dsplab::PatternNote*>(notes);
+  return t->impl.stagePattern(pattern_id, length_milli_qn, cppNotes, num_notes, quantize_to_bar != 0);
+}
+
+void dsplab_transport_human_note_on(dsplab_transport_t* t, int32_t midi_note, float velocity) {
+  if (t) {
+    t->impl.humanNoteOn(midi_note, velocity);
+  }
+}
+
+void dsplab_transport_human_note_off(dsplab_transport_t* t, int32_t midi_note) {
+  if (t) {
+    t->impl.humanNoteOff(midi_note);
+  }
+}
+
+void dsplab_transport_set_human_takeover(dsplab_transport_t* t, int32_t active) {
+  if (t) {
+    t->impl.setHumanTakeover(active != 0);
+  }
+}
+
+void dsplab_transport_notify_overload(dsplab_transport_t* t, uint32_t dropped_frames) {
+  if (t) {
+    t->impl.notifyOverload(dropped_frames);
+  }
+}
+
+void dsplab_transport_panic(dsplab_transport_t* t) {
+  if (t) {
+    t->impl.panic();
+  }
+}
+
+void dsplab_transport_get_state(const dsplab_transport_t* t, dsplab_transport_state_t* out_state) {
+  if (!t || !out_state) {
+    return;
+  }
+  auto* cppState = reinterpret_cast<dsplab::TransportState*>(out_state);
+  t->impl.getState(*cppState);
+}
+
+void dsplab_transport_process(dsplab_transport_t* t, float* out_l, float* out_r, size_t num_frames) {
+  if (!t || num_frames == 0) {
+    return;
+  }
+  if ((out_l == nullptr) != (out_r == nullptr)) {
+    return;
+  }
+  t->impl.process(out_l, out_r, num_frames);
 }
 
 } // extern "C"

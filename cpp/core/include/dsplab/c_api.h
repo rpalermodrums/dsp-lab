@@ -10,6 +10,7 @@ extern "C" {
 typedef struct dsplab_synth dsplab_synth_t;
 typedef struct dsplab_fx dsplab_fx_t;
 typedef struct dsplab_sampler dsplab_sampler_t;
+typedef struct dsplab_transport dsplab_transport_t;
 
 typedef enum dsplab_param_id {
   DSPLAB_PARAM_WAVEFORM = 0,
@@ -165,6 +166,39 @@ int32_t dsplab_synth_import_snapshot(dsplab_synth_t* synth, const dsplab_preset_
 
 void dsplab_fx_set_bypass_mask(dsplab_fx_t* fx, uint32_t bypass_mask);
 uint32_t dsplab_fx_get_bypass_mask(const dsplab_fx_t* fx);
+
+/* Wave 7 Dual-Clock Musical Transport & Post-v1 Gate E9 Qualification Engine C ABI */
+typedef struct dsplab_pattern_note {
+  int64_t start_milli_qn;
+  int64_t duration_milli_qn;
+  int32_t midi_note;
+  float velocity;
+} dsplab_pattern_note_t;
+
+typedef struct dsplab_transport_state {
+  uint64_t hardware_frames;
+  int64_t arrangement_milli_qn;
+  int32_t current_bar;
+  uint32_t active_pattern_id;
+  uint32_t pending_pattern_id;
+  uint32_t overload_recoveries;
+  int32_t human_takeover_active;
+} dsplab_transport_state_t;
+
+dsplab_transport_t* dsplab_transport_create(double sample_rate, size_t max_block_size);
+void dsplab_transport_destroy(dsplab_transport_t* t);
+void dsplab_transport_reset(dsplab_transport_t* t);
+void dsplab_transport_set_tempo(dsplab_transport_t* t, double bpm, int32_t beats_per_bar);
+int32_t dsplab_transport_stage_pattern(
+    dsplab_transport_t* t, uint32_t pattern_id, int64_t length_milli_qn,
+    const dsplab_pattern_note_t* notes, size_t num_notes, int32_t quantize_to_bar);
+void dsplab_transport_human_note_on(dsplab_transport_t* t, int32_t midi_note, float velocity);
+void dsplab_transport_human_note_off(dsplab_transport_t* t, int32_t midi_note);
+void dsplab_transport_set_human_takeover(dsplab_transport_t* t, int32_t active);
+void dsplab_transport_notify_overload(dsplab_transport_t* t, uint32_t dropped_frames);
+void dsplab_transport_panic(dsplab_transport_t* t);
+void dsplab_transport_get_state(const dsplab_transport_t* t, dsplab_transport_state_t* out_state);
+void dsplab_transport_process(dsplab_transport_t* t, float* out_l, float* out_r, size_t num_frames);
 
 #ifdef __cplusplus
 }

@@ -15,10 +15,10 @@ cpp/plugin/          AU / VST3 / optional CLAP / Standalone polyphonic synth plu
 rust/dsp-core/       Pure Rust DSP core + unit tests + zero-allocation RT test harness (rt_no_alloc)
 rust/dsp-cli/        Rust 30s 8-voice throughput benchmark
 rust/dsp-rt/         Cross-platform standalone real-time audio engine (cpal + SpscRingBuffer + --self-test)
-rust/dsp-ffi/        Rust cdylib exposing the identical extern "C" ABI (synth, MPE/snapshots/event-render, stereo FX bypass, sample zones, offline sinc/pvoc/AURAL/stem-EQ)
+rust/dsp-ffi/        Rust cdylib exposing the identical extern "C" ABI (synth, MPE/snapshots/event-render, stereo FX bypass, sample zones, musical transport E9, offline sinc/pvoc/AURAL/stem-EQ)
 rust/dsp-wasm/       Rust WebAssembly module with zero-GC linear-memory scratch buffers + FDN reverb/chorus
-adapters/python/     Zero-dependency Python FFI, multi-timbral reference renderer (dsplab_reference/v1), Pocket Gates E3-E7 suite & offline DSP bridge
-adapters/typescript/ TypeScript WASM wrapper, Node runner & browser AudioWorklet studio demo
+adapters/python/     Zero-dependency Python FFI, multi-timbral reference renderer (dsplab_reference/v1), MusicalTransportEngine (Gate E9), Clasp loopback gateway, Pocket Gates E3-E7/E9 suites & offline DSP bridge
+adapters/typescript/ TypeScript WASM wrapper, Node runner, browser AudioWorklet studio demo & Layer-4 Clasp Voicing/Pad-Kit Audition Workbench (clasp-bench/)
 presets/             Canonical dsplab.preset/v1 JSON factory & voicing/MPE reference presets shared across all targets
 ```
 
@@ -40,6 +40,9 @@ presets/             Canonical dsplab.preset/v1 JSON factory & voicing/MPE refer
 - **Multi-Timbral Reference Renderer & "Glass-Box" Qualification Fixture (`dsplab_reference/v1`, Gates `E3`–`E7`, `reference_renderer.py`)**
   - **`dsplab_reference/v1` (`qn_to_frame`, `midi_reference_render_wav`, `midi_reference_compare_wavs`):** Exact `fractions.Fraction` step-tempo piecewise quarter-note-to-frame integration (zero floating-point accumulation drift), sample-accurate sub-block event scheduler (`dsplab_synth_render_events` dispatching `NoteOnCh`, `NoteOffCh`, `ChExpr`, `ParamSet`, `Sustain`, and `SeekFlush`), optional `SampleZonePlayer` pad-kit bus mixing, overwrite-refusing (`FileExistsError`) SHA-256-sealed WAV receipts (`dsplab.midi-reference-render/v1`, AURAL `measurement` sidecar, `human_listening: "not_performed"`), and frame-locked candidate voicing comparison (`dsplab.midi-reference-compare/v1`) for `pocket practice-review`.
   - **Pocket Gates `E3`–`E7` Glass-Box Qualification (`test_glassbox_gates.py`):** Dual-backend (`rust` and `cpp`) qualification across **`E3`** closed-form `[0, 1] <-> physical` parameter transfer functions (`dsplab_param_norm_to_phys` / `dsplab_param_phys_to_norm`), exact `dsplab_synth_get_param` readback for all 19 parameters `0..18`, and AURAL `spectral_centroid_hz` acoustic verification; **`E4`** sample-accurate parameter automation curves & sub-block `frame_offset` shift invariance; **`E5`** MPE member-channel isolation (`note_on_ch` / `note_off_ch` / `set_ch_expression` with simultaneous identical MIDI note `60` bent `+12 st` vs `-12 st`), `CC64` sustain hold, and click-free loop-boundary `SeekFlush`; **`E6`** lossless 20-float `DspLabPresetSnapshot` & relocatable `dsplab.preset/v1` JSON round-trip (including C++ -> Rust portability); and **`E7`** dynamic 2-in/2-out FX bypass topology (`dsplab_fx_set_bypass_mask`) with exact `72 -> 0` PDC `latency_samples` impulse alignment and `< -60 dBFS` FDN reverb tail bounds.
+- **Dual-Clock Musical Transport (`Gate E9`) & Clasp Loopback Workbench (`dsplab_transport_e9/v1`, `dsplab_clasp_workbench/v1`)**
+  - **`dsplab_transport_e9/v1` (`MusicalTransport`, `MusicalTransportEngine`, `test_wave7_clasp_and_e9.py`):** Allocation-free (`DSPLAB_NONBLOCKING` / `rt_no_alloc`) dual-clock musical transport across C++20, Rust, 12-symbol `dsplab_transport_*` C-ABI FFI, and Python—tracking monotonic `hardware_frames` alongside an exact integer rational `arrangement_milli_qn` clock (zero drift over multi-hour runs), sample-accurate mid-block bar-quantized accompaniment pattern handoff on MPE channel `1`, live human MIDI takeover (`set_human_takeover(True)`) keeping channel `0` uninterrupted, fault-injected XRUN/overload phase-preserving recovery (`notify_overload`), and hard-zero `panic()`.
+  - **`dsplab_clasp_workbench/v1` (`ClaspGateway`, `start_clasp_workbench`, `adapters/typescript/clasp-bench/`):** Loopback-only (`127.0.0.1`) Layer-3 Clasp HTTP gateway and Layer-4 browser **Voicing & Pad-Kit Audition Workbench** enforcing Host/Origin validation (`403` on foreign `Origin`), `COOP`/`COEP` `SharedArrayBuffer` headers, idempotent `request_id` journaling (`work_dir/requests/<request_id>.json`), bounded chord-voicing candidate generation (`no_addition` + 4 geometric profiles with zero preference claims), and a mandatory `dsplab_reference/v1` offline WAV render seal before accepting attributed `actor_kind: "human"` listening reports (`dsplab.clasp-listening-report/v1`).
 - **Filters & Nonlinear / Analog Modeling (`TptSvf`, `LadderFilter`, `OversampledSaturator`, `Oversampler<N>`, `WdfDiodeClipper`)**
   - 12 dB/oct Topology-Preserving Transform State-Variable Filter (`TptSvf`) and 24 dB/oct 4-pole nonlinear ZDF Moog-style `LadderFilter`.
   - Generalized `Oversampler<N>` (`2x`/`4x`), 2x oversampled soft-clipping saturator, and Wave Digital Filter (`WdfDiodeClipper`) passive RC + antiparallel diode clipper.
@@ -107,17 +110,22 @@ cmake --build build-plugin --parallel
 ./rust/target/release/dsp-cli
 ```
 
-### Python FFI Parity, DSP Quality & Pocket Gates `E3`–`E7` Qualification Suites
+### Python FFI Parity, DSP Quality, Pocket Gates `E3`–`E7`/`E9` & Clasp Loopback Workbench
 
 ```bash
 # Ensure C++ and Rust shared libraries are built
 cmake --build build-plugin --target dsp_core_shared
 (cd rust && cargo build --release -p dsp-ffi)
 
-# Run C++ vs. Rust sample-parity check, 14-part DSP quality suite (a)-(n), and Wave 6 Glass-Box Gates E3-E7 + dsplab_reference/v1 suite
+# Run C++ vs. Rust sample-parity check, 14-part DSP quality suite (a)-(n), Wave 6 Gates E3-E7, and Wave 7 Gate E9 + Clasp suite
 python3 adapters/python/tests/test_adapter.py
 python3 adapters/python/tests/test_dsp_quality.py
 python3 adapters/python/tests/test_glassbox_gates.py
+python3 adapters/python/tests/test_wave7_clasp_and_e9.py
+
+# Launch the loopback-only (127.0.0.1) Clasp Voicing & Pad-Kit Audition Workbench (COOP/COEP SharedArrayBuffer + sealed offline renders)
+PYTHONPATH=adapters/python python3 -m dsplab_py.clasp_gateway --port 8788
+# Open http://127.0.0.1:8788 in a browser
 ```
 
 ### WASM Build, Node Runner & Browser Studio (`SharedArrayBuffer` + WebMIDI + FDN Reverb + X/Y Pad)

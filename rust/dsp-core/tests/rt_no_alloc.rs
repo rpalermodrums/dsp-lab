@@ -4,10 +4,11 @@ use std::cell::Cell;
 use dsp_core::{
     param_norm_to_phys, param_phys_to_norm, DspEffectProcessor, DspNode, FdnReverb8, FilterType,
     FixedModMatrix, KarplusStrongString, LadderFilter, LookaheadCompressorLimiter, ModDest,
-    ModSource, PolySynth, SampleZoneEngine, ScheduledEvent, Series, SpectralMode, SpscRingBuffer,
-    StereoChorus, StereoPhaser, StftProcessor, SvfMode, TptSvf, TripleBuffer, WdfDiodeClipper,
-    EVT_CH_EXPR, EVT_NOTE_OFF_CH, EVT_NOTE_ON_CH, EVT_PARAM_SET, EVT_SEEK_FLUSH, EVT_SUSTAIN,
-    FX_BYPASS_CHORUS, FX_BYPASS_COMP_LIMITER, FX_BYPASS_FDN_REVERB, FX_BYPASS_PHASER, PARAM_COUNT,
+    ModSource, MusicalTransport, PatternNote, PolySynth, SampleZoneEngine, ScheduledEvent, Series,
+    SpectralMode, SpscRingBuffer, StereoChorus, StereoPhaser, StftProcessor, SvfMode, TptSvf,
+    TripleBuffer, WdfDiodeClipper, EVT_CH_EXPR, EVT_NOTE_OFF_CH, EVT_NOTE_ON_CH, EVT_PARAM_SET,
+    EVT_SEEK_FLUSH, EVT_SUSTAIN, FX_BYPASS_CHORUS, FX_BYPASS_COMP_LIMITER, FX_BYPASS_FDN_REVERB,
+    FX_BYPASS_PHASER, PARAM_COUNT,
 };
 
 struct CountingAlloc;
@@ -622,4 +623,102 @@ fn rt_wave6_fx_dynamic_bypass_mask_zero_alloc() {
 
     assert!(out_l.iter().all(|x| x.is_finite()));
     assert!(out_r.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn rt_wave7_musical_transport_and_gate_e9_zero_alloc() {
+    let mut transport = MusicalTransport::new();
+    transport.prepare(48_000.0, 257);
+
+    let pat1 = [
+        PatternNote {
+            start_milli_qn: 0,
+            duration_milli_qn: 1000,
+            midi_note: 48,
+            velocity: 0.85,
+        },
+        PatternNote {
+            start_milli_qn: 1000,
+            duration_milli_qn: 1000,
+            midi_note: 55,
+            velocity: 0.8,
+        },
+        PatternNote {
+            start_milli_qn: 2000,
+            duration_milli_qn: 1000,
+            midi_note: 60,
+            velocity: 0.8,
+        },
+        PatternNote {
+            start_milli_qn: 3000,
+            duration_milli_qn: 1000,
+            midi_note: 64,
+            velocity: 0.8,
+        },
+    ];
+    let pat2 = [
+        PatternNote {
+            start_milli_qn: 0,
+            duration_milli_qn: 2000,
+            midi_note: 50,
+            velocity: 0.9,
+        },
+        PatternNote {
+            start_milli_qn: 2000,
+            duration_milli_qn: 2000,
+            midi_note: 57,
+            velocity: 0.85,
+        },
+    ];
+
+    let mut out_l = [0.0_f32; 257];
+    let mut out_r = [0.0_f32; 257];
+
+    assert_no_alloc(
+        "MusicalTransport stage_pattern + mid-block bar handoff + human_note_on/off + takeover + notify_overload + panic",
+        || {
+            transport.set_tempo(120.0, 4);
+            transport.stage_pattern(1, 4000, &pat1, true).unwrap();
+            transport.process(&mut out_l, &mut out_r);
+
+            // Stage bar-quantized pending pattern 2 and advance across exact bar boundary (frame 96,000)
+            // using irregular 257-frame prime callback blocks so handoff splits mid-block!
+            transport.stage_pattern(2, 4000, &pat2, true).unwrap();
+            let mut frames = 257usize;
+            while frames < 96_500 {
+                transport.process(&mut out_l, &mut out_r);
+                frames += 257;
+            }
+            assert_eq!(transport.state().active_pattern_id, 2);
+            assert_eq!(transport.state().pending_pattern_id, 0);
+
+            // Live human notes on channel 0 + human takeover suppressing channel 1
+            transport.human_note_on(60, 0.85);
+            transport.human_note_on(64, 0.8);
+            transport.process(&mut out_l, &mut out_r);
+
+            transport.set_human_takeover(true);
+            transport.process(&mut out_l, &mut out_r);
+            transport.set_human_takeover(false);
+            transport.process(&mut out_l, &mut out_r);
+
+            // Immediate unquantized pattern switch
+            transport.stage_pattern(3, 4000, &pat1, false).unwrap();
+            transport.process(&mut out_l, &mut out_r);
+
+            // Fault-injected XRUN / overload recovery (< 512 and >= 512 seek_flush paths)
+            transport.notify_overload(128);
+            transport.process(&mut out_l, &mut out_r);
+            transport.notify_overload(1024);
+            transport.process(&mut out_l, &mut out_r);
+
+            transport.human_note_off(60);
+            transport.human_note_off(64);
+            transport.panic();
+            transport.process(&mut out_l, &mut out_r);
+        },
+    );
+
+    assert!(out_l.iter().all(|&x| x == 0.0));
+    assert!(out_r.iter().all(|&x| x == 0.0));
 }

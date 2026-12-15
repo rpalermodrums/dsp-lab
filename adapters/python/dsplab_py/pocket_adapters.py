@@ -25,6 +25,8 @@ PROFILE_PVOC_TRANSIENT = "dsplab_pvoc_transient/v1"
 PROFILE_AURAL_MEASURE = "dsplab_aural_measure/v1"
 PROFILE_STEM_EQ = "dsplab_stem_eq/v1"
 PROFILE_REFERENCE = "dsplab_reference/v1"
+PROFILE_TRANSPORT_E9 = "dsplab_transport_e9/v1"
+PROFILE_CLASP_WORKBENCH = "dsplab_clasp_workbench/v1"
 
 _WAVE5_SYMBOLS: tuple[str, ...] = (
     "dsplab_sinc_output_frames",
@@ -47,6 +49,21 @@ _WAVE6_SYMBOLS: tuple[str, ...] = (
     "dsplab_synth_import_snapshot",
     "dsplab_fx_set_bypass_mask",
     "dsplab_fx_get_bypass_mask",
+)
+
+_WAVE7_SYMBOLS: tuple[str, ...] = (
+    "dsplab_transport_create",
+    "dsplab_transport_destroy",
+    "dsplab_transport_reset",
+    "dsplab_transport_set_tempo",
+    "dsplab_transport_stage_pattern",
+    "dsplab_transport_human_note_on",
+    "dsplab_transport_human_note_off",
+    "dsplab_transport_set_human_takeover",
+    "dsplab_transport_notify_overload",
+    "dsplab_transport_panic",
+    "dsplab_transport_get_state",
+    "dsplab_transport_process",
 )
 
 
@@ -189,9 +206,11 @@ def _probe_backend_status(backend: BackendName) -> dict[str, Any]:
             "path": None,
             "wave5_ready": False,
             "wave6_ready": False,
+            "wave7_ready": False,
             "synth_ready": False,
             "missing_symbols": list(_WAVE5_SYMBOLS),
             "missing_wave6_symbols": list(_WAVE6_SYMBOLS),
+            "missing_wave7_symbols": list(_WAVE7_SYMBOLS),
         }
 
     try:
@@ -202,21 +221,25 @@ def _probe_backend_status(backend: BackendName) -> dict[str, Any]:
             "path": str(path),
             "wave5_ready": False,
             "wave6_ready": False,
+            "wave7_ready": False,
             "synth_ready": False,
             "error": str(exc),
         }
 
     missing = [sym for sym in _WAVE5_SYMBOLS if not hasattr(lib, sym)]
     missing_w6 = [sym for sym in _WAVE6_SYMBOLS if not hasattr(lib, sym)]
+    missing_w7 = [sym for sym in _WAVE7_SYMBOLS if not hasattr(lib, sym)]
     synth_ready = hasattr(lib, "dsplab_synth_create")
     return {
         "available": True,
         "path": str(path),
         "wave5_ready": len(missing) == 0,
         "wave6_ready": synth_ready and len(missing_w6) == 0,
+        "wave7_ready": synth_ready and len(missing_w7) == 0,
         "synth_ready": synth_ready,
         "missing_symbols": missing,
         "missing_wave6_symbols": missing_w6,
+        "missing_wave7_symbols": missing_w7,
     }
 
 
@@ -235,8 +258,14 @@ def capabilities_list() -> dict[str, Any]:
         for name, st in (("rust", rust_status), ("cpp", cpp_status))
         if st["available"] and st["wave6_ready"]
     ]
+    wave7_backends = [
+        name
+        for name, st in (("rust", rust_status), ("cpp", cpp_status))
+        if st["available"] and st["wave7_ready"]
+    ]
     wave5_avail = len(wave5_backends) > 0
     wave6_avail = len(wave6_backends) > 0
+    wave7_avail = len(wave7_backends) > 0
 
     profiles: dict[str, dict[str, Any]] = {
         PROFILE_SINC: {
@@ -300,11 +329,41 @@ def capabilities_list() -> dict[str, Any]:
                 "sample-accurate event scheduler, sample-zone pad bus, and 2-in/2-out stereo FX renderer."
             ),
         },
+        PROFILE_TRANSPORT_E9: {
+            "profile": PROFILE_TRANSPORT_E9,
+            "kind": "musical_transport",
+            "available": wave7_avail,
+            "wave7_ready": wave7_avail,
+            "backends": wave7_backends,
+            "gates_supported": ["E9"],
+            "rt_safe": True,
+            "description": (
+                "Zero-drift integer rational dual-clock musical transport with bar-quantized "
+                "sub-block pattern handoff, live human MIDI takeover, and fault-injected E9 overload recovery."
+            ),
+        },
+        PROFILE_CLASP_WORKBENCH: {
+            "profile": PROFILE_CLASP_WORKBENCH,
+            "kind": "clasp_workbench",
+            "available": wave6_avail,
+            "wave6_ready": wave6_avail,
+            "wave7_ready": wave7_avail,
+            "backends": wave6_backends,
+            "zero_implicit_mutation": True,
+            "overwrite_refusal": True,
+            "mandatory_render_seal": True,
+            "description": (
+                "Loopback-only Clasp gateway and WASM voicing/pad-kit audition workbench with "
+                "COOP/COEP SharedArrayBuffer isolation, idempotent request_id journaling, and "
+                "mandatory dsplab_reference/v1 offline render sealing before human listening reports."
+            ),
+        },
     }
 
     return {
         "schema": SCHEMA_CAPABILITIES,
-        "available": wave5_avail or wave6_avail,
+        "available": wave5_avail or wave6_avail or wave7_avail,
+        "wave7_ready": wave7_avail,
         "backends": {
             "rust": rust_status,
             "cpp": cpp_status,

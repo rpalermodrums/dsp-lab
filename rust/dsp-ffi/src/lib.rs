@@ -4,7 +4,8 @@ use std::slice;
 use dsp_core::{
     aural_measure_stereo, param_norm_to_phys, param_phys_to_norm, pvoc_output_frames,
     pvoc_time_stretch_stereo, sinc_output_frames, sinc_resample_stereo, stem_eq_mid_side,
-    DspEffectProcessor, PolySynth, SampleZoneEngine, ScheduledEvent,
+    DspEffectProcessor, MusicalTransport, PatternNote, PolySynth, SampleZoneEngine, ScheduledEvent,
+    TransportState,
 };
 
 #[repr(C)]
@@ -65,6 +66,42 @@ pub struct DspLabFx {
 #[repr(C)]
 pub struct DspLabSampler {
     inner: SampleZoneEngine,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DspLabPatternNote {
+    pub start_milli_qn: i64,
+    pub duration_milli_qn: i64,
+    pub midi_note: i32,
+    pub velocity: f32,
+}
+
+const _: () = assert!(
+    size_of::<DspLabPatternNote>() == size_of::<PatternNote>()
+        && align_of::<DspLabPatternNote>() == align_of::<PatternNote>()
+);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DspLabTransportState {
+    pub hardware_frames: u64,
+    pub arrangement_milli_qn: i64,
+    pub current_bar: i32,
+    pub active_pattern_id: u32,
+    pub pending_pattern_id: u32,
+    pub overload_recoveries: u32,
+    pub human_takeover_active: i32,
+}
+
+const _: () = assert!(
+    size_of::<DspLabTransportState>() == size_of::<TransportState>()
+        && align_of::<DspLabTransportState>() == align_of::<TransportState>()
+);
+
+#[repr(C)]
+pub struct DspLabTransport {
+    inner: MusicalTransport,
 }
 
 // ============================================================================
@@ -677,6 +714,157 @@ pub unsafe extern "C" fn dsplab_stem_eq_mid_side(
     }
 }
 
+// ============================================================================
+// Wave 7 Dual-Clock Musical Transport & Gate E9 Qualification C ABI
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn dsplab_transport_create(
+    sample_rate: f64,
+    max_block_size: usize,
+) -> *mut DspLabTransport {
+    let mut inner = MusicalTransport::new();
+    inner.prepare(sample_rate, max_block_size);
+    Box::into_raw(Box::new(DspLabTransport { inner }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_destroy(t: *mut DspLabTransport) {
+    if !t.is_null() {
+        drop(Box::from_raw(t));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_reset(t: *mut DspLabTransport) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.reset();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_set_tempo(
+    t: *mut DspLabTransport,
+    bpm: f64,
+    beats_per_bar: i32,
+) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.set_tempo(bpm, beats_per_bar);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_stage_pattern(
+    t: *mut DspLabTransport,
+    pattern_id: u32,
+    length_milli_qn: i64,
+    notes: *const DspLabPatternNote,
+    num_notes: usize,
+    quantize_to_bar: i32,
+) -> i32 {
+    let Some(tr) = t.as_mut() else {
+        return -1;
+    };
+    if num_notes > 0 && notes.is_null() {
+        return -1;
+    }
+    let note_slice: &[PatternNote] = if num_notes == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(notes.cast::<PatternNote>(), num_notes)
+    };
+    match tr
+        .inner
+        .stage_pattern(pattern_id, length_milli_qn, note_slice, quantize_to_bar != 0)
+    {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_human_note_on(
+    t: *mut DspLabTransport,
+    midi_note: i32,
+    velocity: f32,
+) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.human_note_on(midi_note, velocity);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_human_note_off(
+    t: *mut DspLabTransport,
+    midi_note: i32,
+) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.human_note_off(midi_note);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_set_human_takeover(
+    t: *mut DspLabTransport,
+    active: i32,
+) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.set_human_takeover(active != 0);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_notify_overload(
+    t: *mut DspLabTransport,
+    dropped_frames: u32,
+) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.notify_overload(dropped_frames);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_panic(t: *mut DspLabTransport) {
+    if let Some(tr) = t.as_mut() {
+        tr.inner.panic();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_get_state(
+    t: *const DspLabTransport,
+    out_state: *mut DspLabTransportState,
+) {
+    if let (Some(tr), Some(dst)) = (t.as_ref(), out_state.as_mut()) {
+        let s = tr.inner.state();
+        *dst = DspLabTransportState {
+            hardware_frames: s.hardware_frames,
+            arrangement_milli_qn: s.arrangement_milli_qn,
+            current_bar: s.current_bar,
+            active_pattern_id: s.active_pattern_id,
+            pending_pattern_id: s.pending_pattern_id,
+            overload_recoveries: s.overload_recoveries,
+            human_takeover_active: s.human_takeover_active,
+        };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_transport_process(
+    t: *mut DspLabTransport,
+    out_l: *mut f32,
+    out_r: *mut f32,
+    num_frames: usize,
+) {
+    if let Some(tr) = t.as_mut() {
+        if !out_l.is_null() && !out_r.is_null() && out_l != out_r && num_frames > 0 {
+            let l = slice::from_raw_parts_mut(out_l, num_frames);
+            let r = slice::from_raw_parts_mut(out_r, num_frames);
+            tr.inner.process(l, r);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,6 +1211,100 @@ mod tests {
             assert_eq!(dsplab_fx_get_bypass_mask(fx), 1 << 2);
             assert_eq!(dsplab_fx_latency_samples(fx), 0);
             dsplab_fx_destroy(fx);
+        }
+    }
+
+    #[test]
+    fn ffi_wave7_transport_and_gate_e9_roundtrip() {
+        unsafe {
+            let tr = dsplab_transport_create(48_000.0, 257);
+            assert!(!tr.is_null());
+            dsplab_transport_set_tempo(tr, 120.0, 4);
+
+            // Guard checks
+            assert_eq!(
+                dsplab_transport_stage_pattern(tr, 1, 0, std::ptr::null(), 0, 0),
+                -1
+            );
+            assert_eq!(
+                dsplab_transport_stage_pattern(tr, 1, 4000, std::ptr::null(), 1, 0),
+                -1
+            );
+
+            let pat1 = [DspLabPatternNote {
+                start_milli_qn: 0,
+                duration_milli_qn: 2000,
+                midi_note: 60,
+                velocity: 0.85,
+            }];
+            let pat2 = [DspLabPatternNote {
+                start_milli_qn: 0,
+                duration_milli_qn: 2000,
+                midi_note: 67,
+                velocity: 0.9,
+            }];
+
+            assert_eq!(
+                dsplab_transport_stage_pattern(tr, 1, 4000, pat1.as_ptr(), pat1.len(), 1),
+                0
+            );
+
+            let mut st = DspLabTransportState::default();
+            dsplab_transport_get_state(tr, &mut st);
+            assert_eq!(st.active_pattern_id, 1);
+            assert_eq!(st.pending_pattern_id, 0);
+
+            let mut l = [0.0_f32; 257];
+            let mut r = [0.0_f32; 257];
+            dsplab_transport_process(tr, l.as_mut_ptr(), r.as_mut_ptr(), 257);
+
+            // Stage quantized pattern 2 for bar 1 (frame 96,000)
+            assert_eq!(
+                dsplab_transport_stage_pattern(tr, 2, 4000, pat2.as_ptr(), pat2.len(), 1),
+                0
+            );
+            dsplab_transport_get_state(tr, &mut st);
+            assert_eq!(st.active_pattern_id, 1);
+            assert_eq!(st.pending_pattern_id, 2);
+
+            let mut total = 257usize;
+            while total < 96_118 {
+                dsplab_transport_process(tr, l.as_mut_ptr(), r.as_mut_ptr(), 257);
+                total += 257;
+            }
+            dsplab_transport_get_state(tr, &mut st);
+            assert_eq!(st.hardware_frames, 96_118);
+            assert_eq!(st.current_bar, 1);
+            assert_eq!(st.active_pattern_id, 2);
+            assert_eq!(st.pending_pattern_id, 0);
+
+            // Human takeover + live ch-0 note + E9 overload recovery + panic + reset
+            dsplab_transport_set_human_takeover(tr, 1);
+            dsplab_transport_human_note_on(tr, 64, 0.85);
+            dsplab_transport_process(tr, l.as_mut_ptr(), r.as_mut_ptr(), 257);
+            assert!(l.iter().any(|&x| x.abs() > 1e-3));
+
+            dsplab_transport_notify_overload(tr, 1024);
+            dsplab_transport_get_state(tr, &mut st);
+            assert_eq!(st.overload_recoveries, 1);
+            assert_eq!(st.human_takeover_active, 1);
+            dsplab_transport_process(tr, l.as_mut_ptr(), r.as_mut_ptr(), 257);
+            assert!(l.iter().all(|x| x.is_finite()));
+
+            dsplab_transport_human_note_off(tr, 64);
+            dsplab_transport_panic(tr);
+            dsplab_transport_process(tr, l.as_mut_ptr(), r.as_mut_ptr(), 257);
+            assert!(l.iter().all(|&x| x == 0.0));
+
+            dsplab_transport_reset(tr);
+            dsplab_transport_get_state(tr, &mut st);
+            assert_eq!(st.hardware_frames, 0);
+            assert_eq!(st.arrangement_milli_qn, 0);
+            assert_eq!(st.active_pattern_id, 0);
+            assert_eq!(st.overload_recoveries, 0);
+            assert_eq!(st.human_takeover_active, 0);
+
+            dsplab_transport_destroy(tr);
         }
     }
 }
