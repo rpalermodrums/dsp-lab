@@ -5,13 +5,18 @@
 #include <vector>
 
 #include "dsplab/c_api.h"
+#include "dsplab/dynamics_fx.hpp"
+#include "dsplab/fdn_reverb.hpp"
+#include "dsplab/fx_processor.hpp"
 #include "dsplab/karplus_strong.hpp"
 #include "dsplab/ladder_filter.hpp"
 #include "dsplab/mod_matrix.hpp"
+#include "dsplab/modulation_fx.hpp"
 #include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/oversampler.hpp"
 #include "dsplab/poly_synth.hpp"
+#include "dsplab/sample_zone_engine.hpp"
 #include "dsplab/saturator.hpp"
 #include "dsplab/simd.hpp"
 #include "dsplab/spsc_queue.hpp"
@@ -731,6 +736,401 @@ void testMpeNoteExpression() {
   dsplab_synth_destroy(s);
 }
 
+void testAntiClickStealSustainPanicSeekFlush() {
+  constexpr double kSr = 48000.0;
+
+  // 1. Anti-click 3 ms crossfade ramp on 8-voice steal & active note retrigger
+  {
+    dsplab::PolySynth synth;
+    synth.prepare(kSr, 256);
+    dsplab::SynthParams p = synth.params();
+    p.waveform = dsplab::Waveform::Saw;
+    p.cutoffHz = 6000.0f;
+    p.drive = 1.0f;
+    p.delayMix = 0.0f;
+    p.attackSec = 0.002f;
+    p.decaySec = 0.05f;
+    p.sustainLevel = 1.0f;
+    p.masterGain = 0.8f;
+    synth.setParams(p);
+
+    // Fill all 8 voices
+    for (int n = 48; n < 56; ++n) {
+      synth.noteOn(n, 1.0f);
+    }
+    std::vector<float> preL(512), preR(512);
+    synth.process(preL.data(), preR.data(), 512);
+
+    // Advance single frames until |lastSample| is substantial (> 0.15) to test worst-case steal point
+    float prevL = preL.back();
+    float prevR = preR.back();
+    for (int step = 0; step < 128 && std::fabs(prevL) < 0.15f; ++step) {
+      synth.process(&prevL, &prevR, 1);
+    }
+    check(std::fabs(prevL) >= 0.10f, "Expected substantial pre-steal amplitude, got " + std::to_string(prevL));
+
+    // Steal all 8 active voices simultaneously; without a kill ramp, output would jump by ~|prevL|
+    for (int n = 72; n < 80; ++n) {
+      synth.noteOn(n, 1.0f);
+    }
+    std::vector<float> postL(256), postR(256);
+    synth.process(postL.data(), postR.data(), 256);
+    const float stealStepJump = std::fabs(postL[0] - prevL);
+    check(stealStepJump < std::fabs(prevL) * 0.25f,
+          "Anti-click voice steal step discontinuity too large: jump=" + std::to_string(stealStepJump) +
+              " vs prev=" + std::to_string(prevL));
+  }
+
+  // 2. CC64 sustain pedal holds notes past noteOff until setSustainPedal(false), plus panic() & seekFlush()
+  {
+    dsplab_synth_t* s = dsplab_synth_create(kSr, 256);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_ATTACK_SEC, 0.005f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DECAY_SEC, 0.02f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_SUSTAIN_LEVEL, 0.85f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_RELEASE_SEC, 0.04f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_MIX, 0.35f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_FEEDBACK, 0.65f);
+
+    dsplab_synth_set_sustain(s, 1);
+    dsplab_synth_note_on(s, 60, 0.9f);
+
+    std::vector<float> bufL(4096), bufR(4096);
+    dsplab_synth_process(s, bufL.data(), bufR.data(), 2048);
+
+    // Key up while CC64 pedal is down -> note must remain sustained well beyond releaseSec (40 ms = 1920 frames)
+    dsplab_synth_note_off(s, 60);
+    for (int blk = 0; blk < 3; ++blk) {
+      dsplab_synth_process(s, bufL.data(), bufR.data(), 4096);
+    }
+    double sustainedEnergy = 0.0;
+    for (size_t i = 0; i < 4096; ++i) {
+      sustainedEnergy += static_cast<double>(bufL[i]) * static_cast<double>(bufL[i]);
+    }
+    const double sustainedRms = std::sqrt(sustainedEnergy / 4096.0);
+    check(sustainedRms > 0.03,
+          "CC64 sustain pedal failed to hold note after noteOff: rms=" + std::to_string(sustainedRms));
+
+    // Lift CC64 pedal -> note enters release and decays
+    dsplab_synth_set_sustain(s, 0);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_MIX, 0.0f);
+    for (int blk = 0; blk < 2; ++blk) {
+      dsplab_synth_process(s, bufL.data(), bufR.data(), 4096);
+    }
+    double releasedEnergy = 0.0;
+    for (size_t i = 2048; i < 4096; ++i) {
+      releasedEnergy += static_cast<double>(bufL[i]) * static_cast<double>(bufL[i]);
+    }
+    check(releasedEnergy < 1.0e-6,
+          "Lifting CC64 sustain pedal should release sustained note to silence, energy=" +
+              std::to_string(releasedEnergy));
+
+    // Re-trigger with delay & sustain, then test seekFlush() (~3 ms smooth fade-out + cleared delay/sustain)
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_MIX, 0.45f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_FEEDBACK, 0.80f);
+    dsplab_synth_set_sustain(s, 1);
+    dsplab_synth_note_on(s, 64, 0.95f);
+    dsplab_synth_note_off(s, 64); // held by sustain
+    dsplab_synth_process(s, bufL.data(), bufR.data(), 2048);
+
+    float preFlushL = bufL[2047];
+    float preFlushR = bufR[2047];
+    for (int step = 0; step < 128 && std::fabs(preFlushL) < 0.08f; ++step) {
+      dsplab_synth_process(s, &preFlushL, &preFlushR, 1);
+    }
+    dsplab_synth_seek_flush(s);
+    std::vector<float> flushL(512), flushR(512);
+    dsplab_synth_process(s, flushL.data(), flushR.data(), 512);
+    check(std::fabs(flushL[0] - preFlushL) < 0.02f,
+          "seekFlush() should start smooth 3 ms fade from last output without step click");
+    float postFadeMax = 0.0f;
+    for (size_t i = 200; i < 512; ++i) {
+      postFadeMax = std::max({postFadeMax, std::fabs(flushL[i]), std::fabs(flushR[i])});
+    }
+    check(postFadeMax == 0.0f,
+          "seekFlush() must reach exact zero after 3 ms fade with delays/sustain cleared, got " +
+              std::to_string(postFadeMax));
+
+    // Test panic() -> immediate exact zero on sample 0
+    dsplab_synth_set_sustain(s, 1);
+    dsplab_synth_note_on(s, 55, 1.0f);
+    dsplab_synth_note_on(s, 62, 1.0f);
+    dsplab_synth_process(s, bufL.data(), bufR.data(), 1024);
+    dsplab_synth_panic(s);
+    std::vector<float> panicL(256, 1.0f), panicR(256, 1.0f);
+    dsplab_synth_process(s, panicL.data(), panicR.data(), 256);
+    float panicPeak = 0.0f;
+    for (size_t i = 0; i < 256; ++i) {
+      panicPeak = std::max({panicPeak, std::fabs(panicL[i]), std::fabs(panicR[i])});
+    }
+    check(panicPeak == 0.0f, "panic() must immediately zero output, got peak=" + std::to_string(panicPeak));
+    dsplab_synth_destroy(s);
+  }
+}
+
+void testStereoFxSuiteAndCAbi() {
+  constexpr double kSr = 48000.0;
+
+  // 1. FdnReverb8: 8x8 Householder reverb tail energy, decay, and stereo spread
+  {
+    dsplab::FdnReverb8 rev;
+    rev.prepare(kSr, 256);
+    rev.setMix(1.0f);
+    rev.setDecay(0.86f);
+    rev.setDamping(0.35f);
+    rev.setPreDelayMs(4.0f);
+    rev.setStereoSpread(1.0f);
+    check(rev.tailSamples() > 10000, "FdnReverb8 tailSamples() should reflect RT60 decay");
+
+    // Feed 512-sample harmonic burst, then 36,000 samples of silence
+    constexpr size_t kTotal = 36512;
+    double earlyEnergy = 0.0;
+    double lateEnergy = 0.0;
+    double stereoDiffEnergy = 0.0;
+
+    for (size_t i = 0; i < kTotal; ++i) {
+      const float dry = (i < 512)
+          ? (0.8f * std::sin(2.0f * 3.14159265f * 330.0f * static_cast<float>(i) / static_cast<float>(kSr)))
+          : 0.0f;
+      float yL = 0.0f;
+      float yR = 0.0f;
+      rev.processSample(dry, dry, yL, yR);
+      check(std::isfinite(yL) && std::isfinite(yR), "FdnReverb8 produced non-finite sample");
+      check(std::fabs(yL) < 2.0f && std::fabs(yR) < 2.0f, "FdnReverb8 exceeded safe amplitude bound");
+
+      if (i >= 2500 && i < 8500) {
+        earlyEnergy += 0.5 * (static_cast<double>(yL) * yL + static_cast<double>(yR) * yR);
+        const double d = static_cast<double>(yL) - static_cast<double>(yR);
+        stereoDiffEnergy += d * d;
+      } else if (i >= 28000 && i < 34000) {
+        lateEnergy += 0.5 * (static_cast<double>(yL) * yL + static_cast<double>(yR) * yR);
+      }
+    }
+    check(earlyEnergy > 1.0e-2,
+          "FdnReverb8 failed to sustain early tail energy after dry burst: " + std::to_string(earlyEnergy));
+    check(lateEnergy > 0.0 && lateEnergy < earlyEnergy * 0.45,
+          "FdnReverb8 tail should decay over time: early=" + std::to_string(earlyEnergy) +
+              ", late=" + std::to_string(lateEnergy));
+    check(stereoDiffEnergy > 1.0e-4,
+          "FdnReverb8 should produce decorrelated stereo tail from mono input");
+  }
+
+  // 2. LookaheadCompressorLimiter: ~1.5 ms latency, strict brickwall ceiling, & external sidechain ducking
+  {
+    dsplab::LookaheadCompressorLimiter dyn;
+    dyn.prepare(kSr, 256);
+    check(dyn.latencySamples() == 72,
+          "LookaheadCompressorLimiter expected 72-sample (1.5 ms @ 48 kHz) lookahead, got " +
+              std::to_string(dyn.latencySamples()));
+    check(dyn.tailSamples() >= dyn.latencySamples(), "Limiter tailSamples() < latencySamples()");
+
+    dyn.setThresholdDb(-18.0f);
+    dyn.setRatio(6.0f);
+    dyn.setCeilingDb(-6.0f); // ~0.501187 linear ceiling
+    const float ceilingLin = dyn.ceilingLinear();
+
+    constexpr size_t kN = 4096;
+    std::vector<float> inL(kN), inR(kN), outL(kN), outR(kN);
+    for (size_t i = 0; i < kN; ++i) {
+      // +12 dBFS hot sine + transient spike
+      const float spike = (i == 400 || i == 1800) ? 6.0f : 0.0f;
+      inL[i] = 3.5f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / static_cast<float>(kSr)) + spike;
+      inR[i] = -3.2f * std::cos(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / static_cast<float>(kSr)) - spike;
+    }
+    dyn.process(inL.data(), inR.data(), outL.data(), outR.data(), kN);
+
+    float maxAbs = 0.0f;
+    double postLatencyEnergy = 0.0;
+    for (size_t i = 0; i < kN; ++i) {
+      check(std::isfinite(outL[i]) && std::isfinite(outR[i]), "LookaheadCompressorLimiter produced NaN/Inf");
+      maxAbs = std::max({maxAbs, std::fabs(outL[i]), std::fabs(outR[i])});
+      if (i >= dyn.latencySamples()) {
+        postLatencyEnergy += static_cast<double>(outL[i]) * outL[i];
+      }
+    }
+    check(maxAbs <= ceilingLin + 1.0e-6f,
+          "Brickwall limiter exceeded -6 dBFS ceiling: maxAbs=" + std::to_string(maxAbs) +
+              " vs ceiling=" + std::to_string(ceilingLin));
+    check(postLatencyEnergy > 20.0, "LookaheadCompressorLimiter attenuated signal to near-silence");
+
+    // External sidechain ducking test
+    dyn.reset();
+    dyn.setCeilingDb(0.0f);
+    dyn.setThresholdDb(-24.0f);
+    dyn.setRatio(10.0f);
+    std::vector<float> probeIn(1024, 0.2f), zeroSc(1024, 0.0f), hotSc(1024, 2.0f);
+    std::vector<float> unduckedL(1024), unduckedR(1024), duckedL(1024), duckedR(1024);
+    dyn.process(probeIn.data(), probeIn.data(), unduckedL.data(), unduckedR.data(), 1024,
+                zeroSc.data(), zeroSc.data());
+    dyn.reset();
+    dyn.process(probeIn.data(), probeIn.data(), duckedL.data(), duckedR.data(), 1024,
+                hotSc.data(), hotSc.data());
+    check(std::fabs(duckedL.back()) < std::fabs(unduckedL.back()) * 0.5f,
+          "External sidechain failed to duck main stereo signal");
+  }
+
+  // 3. DspEffectProcessor C ABI end-to-end test (latency, ceiling, chorus/phaser/reverb tail)
+  {
+    dsplab_fx_t* fx = dsplab_fx_create(kSr, 256);
+    check(fx != nullptr, "dsplab_fx_create returned nullptr");
+    check(dsplab_fx_latency_samples(fx) > 0, "dsplab_fx_latency_samples should be > 0");
+    check(dsplab_fx_tail_samples(fx) > dsplab_fx_latency_samples(fx),
+          "dsplab_fx_tail_samples should exceed latency");
+
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_CHORUS_MIX, 0.25f);
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_PHASER_MIX, 0.20f);
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_COMP_THRESH_DB, -12.0f);
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_COMP_RATIO, 4.0f);
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_LIMITER_CEILING_DB, -3.0f); // ~0.7079
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_REVERB_MIX, 0.35f);
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_REVERB_DECAY, 0.85f);
+    dsplab_fx_set_param(fx, DSPLAB_FX_PARAM_REVERB_DAMPING, 0.30f);
+
+    constexpr size_t kBurst = 2048;
+    constexpr size_t kTail = 8192;
+    std::vector<float> dryL(kBurst + kTail, 0.0f), dryR(kBurst + kTail, 0.0f);
+    for (size_t i = 0; i < kBurst; ++i) {
+      dryL[i] = 1.8f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / static_cast<float>(kSr));
+      dryR[i] = 1.8f * std::sin(2.0f * 3.14159265f * 554.37f * static_cast<float>(i) / static_cast<float>(kSr));
+    }
+
+    std::vector<float> wetL(kBurst + kTail, 0.0f), wetR(kBurst + kTail, 0.0f);
+    dsplab_fx_process(fx, dryL.data(), dryR.data(), wetL.data(), wetR.data(), kBurst + kTail);
+
+    float fxPeak = 0.0f;
+    double tailEnergy = 0.0;
+    for (size_t i = 0; i < kBurst + kTail; ++i) {
+      check(std::isfinite(wetL[i]) && std::isfinite(wetR[i]), "C ABI dsplab_fx_process produced NaN/Inf");
+      fxPeak = std::max({fxPeak, std::fabs(wetL[i]), std::fabs(wetR[i])});
+      if (i >= kBurst + 1024) {
+        tailEnergy += 0.5 * (static_cast<double>(wetL[i]) * wetL[i] + static_cast<double>(wetR[i]) * wetR[i]);
+      }
+    }
+    check(fxPeak <= 0.72f, "C ABI DspEffectProcessor exceeded limiter ceiling: peak=" + std::to_string(fxPeak));
+    check(tailEnergy > 1.0e-3, "C ABI DspEffectProcessor should sustain 8x8 FDN tail after dry burst ends");
+
+    dsplab_fx_reset(fx);
+    dsplab_fx_destroy(fx);
+  }
+}
+
+void testSampleZoneEngineAndCAbi() {
+  constexpr double kSr = 48000.0;
+
+  dsplab_sampler_t* sampler = dsplab_sampler_create(kSr, 256);
+  check(sampler != nullptr, "dsplab_sampler_create returned nullptr");
+
+  // 1. Exact [start_frame, end_frame) half-open slicing with sentinel guard frames outside window
+  constexpr size_t kTotalSrc = 200;
+  constexpr size_t kStart = 50;
+  constexpr size_t kEnd = 87; // exact 37 frames: [50..86]
+  constexpr size_t kExpectedLen = kEnd - kStart;
+
+  std::vector<float> srcL(kTotalSrc, 999.0f);
+  std::vector<float> srcR(kTotalSrc, -999.0f);
+  for (size_t k = 0; k < kExpectedLen; ++k) {
+    srcL[kStart + k] = 0.25f + 0.01f * static_cast<float>(k);
+    srcR[kStart + k] = -0.20f - 0.01f * static_cast<float>(k);
+  }
+
+  const int32_t rc0 = dsplab_sampler_load_zone(
+      sampler, 36, srcL.data(), srcR.data(), kTotalSrc, kStart, kEnd,
+      /*one_shot=*/1, /*choke_group=*/0, /*velocity_sensitivity=*/0.0f,
+      /*fade_in_frames=*/0, /*fade_out_frames=*/0);
+  check(rc0 == 0, "dsplab_sampler_load_zone valid zone should return 0");
+
+  // Mutate caller buffers after registration to prove engine owns a safe pre-allocated setup copy
+  std::fill(srcL.begin(), srcL.end(), -12345.0f);
+  std::fill(srcR.begin(), srcR.end(), 12345.0f);
+
+  // Trigger at velocity = 0.2f and velocity = 1.0f to verify BOTH exact frame bounds AND
+  // velocitySensitivity == 0.0f fixed unity receiver gain invariance!
+  std::vector<float> vel02L(100, 1.0f), vel02R(100, 1.0f);
+  dsplab_sampler_note_on(sampler, 36, 0.2f);
+  dsplab_sampler_process(sampler, vel02L.data(), vel02R.data(), 100);
+
+  std::vector<float> vel10L(100, 1.0f), vel10R(100, 1.0f);
+  dsplab_sampler_note_on(sampler, 36, 1.0f);
+  dsplab_sampler_process(sampler, vel10L.data(), vel10R.data(), 100);
+
+  float windowMaxErr = 0.0f;
+  float postWindowPeak = 0.0f;
+  float velInvarianceDiff = 0.0f;
+  for (size_t i = 0; i < 100; ++i) {
+    velInvarianceDiff = std::max({velInvarianceDiff,
+                                  std::fabs(vel02L[i] - vel10L[i]),
+                                  std::fabs(vel02R[i] - vel10R[i])});
+    if (i < kExpectedLen) {
+      const float expL = 0.25f + 0.01f * static_cast<float>(i);
+      const float expR = -0.20f - 0.01f * static_cast<float>(i);
+      windowMaxErr = std::max({windowMaxErr, std::fabs(vel10L[i] - expL), std::fabs(vel10R[i] - expR)});
+    } else {
+      postWindowPeak = std::max({postWindowPeak, std::fabs(vel10L[i]), std::fabs(vel10R[i])});
+    }
+  }
+  check(windowMaxErr == 0.0f,
+        "SampleZoneEngine [start_frame, end_frame) samples diverged: maxErr=" + std::to_string(windowMaxErr));
+  check(postWindowPeak == 0.0f,
+        "SampleZoneEngine leaked samples past end_frame (half-open contract violated): peak=" +
+            std::to_string(postWindowPeak));
+  check(velInvarianceDiff == 0.0f,
+        "velocitySensitivity == 0.0f must produce identical output across velocity 0.2 vs 1.0, diff=" +
+            std::to_string(velInvarianceDiff));
+
+  // 2. Choke-group silencing with 3 ms anti-click fast-kill ramp
+  std::vector<float> openHat(4000, 0.75f);
+  std::vector<float> closedHat(24, 0.20f);
+  check(dsplab_sampler_load_zone(sampler, 42, openHat.data(), openHat.data(),
+                                 openHat.size(), 0, openHat.size(), 1, /*choke_group=*/1, 0.0f, 0, 0) == 0,
+        "Failed to load open hi-hat zone");
+  check(dsplab_sampler_load_zone(sampler, 46, closedHat.data(), closedHat.data(),
+                                 closedHat.size(), 0, closedHat.size(), 1, /*choke_group=*/1, 0.0f, 0, 0) == 0,
+        "Failed to load closed hi-hat zone");
+
+  dsplab_sampler_note_on(sampler, 42, 1.0f);
+  std::vector<float> chokePreL(100), chokePreR(100);
+  dsplab_sampler_process(sampler, chokePreL.data(), chokePreR.data(), 100);
+  check(std::fabs(chokePreL.back() - 0.75f) < 1e-6f, "Open hat should be playing at 0.75 before choke");
+
+  // Trigger closed hat in same choke group 1 -> must choke open hat via ~3 ms (144-frame) ramp
+  dsplab_sampler_note_on(sampler, 46, 1.0f);
+  std::vector<float> chokePostL(300), chokePostR(300);
+  dsplab_sampler_process(sampler, chokePostL.data(), chokePostR.data(), 300);
+
+  // Frame 0 includes closedHat (0.20) + openHat kill-ramp start (0.75) -> smooth continuation, not abrupt 0.20 drop
+  check(chokePostL[0] > 0.85f,
+        "Choke-group anti-click ramp failed to preserve open-hat amplitude on transition frame: got " +
+            std::to_string(chokePostL[0]));
+
+  // After 3 ms kill ramp (144 frames) and 24-frame closed hat, Pad 42's remaining 3,700 frames must be silent!
+  float postChokeResidual = 0.0f;
+  for (size_t i = 160; i < 300; ++i) {
+    postChokeResidual = std::max({postChokeResidual, std::fabs(chokePostL[i]), std::fabs(chokePostR[i])});
+  }
+  check(postChokeResidual == 0.0f,
+        "Choke group failed to silence choked voice after 3 ms kill ramp: residual=" +
+            std::to_string(postChokeResidual));
+
+  dsplab_sampler_destroy(sampler);
+
+  // 3. Direct C++ SampleZoneEngine 4-point Hermite pitch-ratio (2.0x) & gated noteOff check
+  dsplab::SampleZoneEngine cppSampler;
+  cppSampler.prepare(kSr, 128);
+  std::vector<float> sineZone(400);
+  for (size_t i = 0; i < sineZone.size(); ++i) {
+    sineZone[i] = std::sin(2.0f * 3.14159265f * static_cast<float>(i) / 40.0f);
+  }
+  check(cppSampler.loadZone(60, sineZone.data(), sineZone.data(), sineZone.size(),
+                            0, sineZone.size(), /*oneShot=*/false, 0, /*velocitySensitivity=*/1.0f, 8, 8) == 0,
+        "C++ SampleZoneEngine loadZone failed");
+  cppSampler.noteOn(60, 0.5f, /*pitchRatio=*/1.5f);
+  std::vector<float> pL(100), pR(100);
+  cppSampler.process(pL.data(), pR.data(), 100);
+  cppSampler.noteOff(60); // gated release -> 3 ms kill ramp
+  std::vector<float> relL(200), relR(200);
+  cppSampler.process(relL.data(), relR.data(), 200);
+  check(std::fabs(relL[199]) == 0.0f, "Gated SampleZoneEngine voice should decay to 0 after noteOff + 3 ms");
+}
+
 } // namespace
 
 int main() {
@@ -752,6 +1152,9 @@ int main() {
   testWdfDiodeClipper();
   testKarplusStrongString();
   testMpeNoteExpression();
+  testAntiClickStealSustainPanicSeekFlush();
+  testStereoFxSuiteAndCAbi();
+  testSampleZoneEngineAndCAbi();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";

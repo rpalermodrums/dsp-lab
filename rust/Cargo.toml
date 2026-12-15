@@ -5,6 +5,7 @@ members = [
   "dsp-cli",
   "dsp-ffi",
   "dsp-wasm",
+  "dsp-rt",
 ]
 
 [profile.release]

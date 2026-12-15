@@ -10,13 +10,16 @@ import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dsplab_py import (
+    FxParamId,
     GainStage,
     MidSideWidthStage,
     ParamId,
     PolySynthEngine,
     ProcessorChain,
     RenderEngine,
+    SampleZonePlayer,
     SoftClipStage,
+    StereoFxEngine,
     StreamingWavWriter,
     load_preset,
 )
@@ -483,6 +486,282 @@ def test_mpe_note_expression_both_backends() -> dict[str, float]:
     return diffs
 
 
+def test_sustain_pedal_and_panic_both_backends() -> dict[str, tuple[float, float]]:
+    """(h) CC64 sustain holds notes past note_off until set_sustain(False); panic() zeroes output."""
+    sr = 48_000.0
+    results: dict[str, tuple[float, float]] = {}
+
+    for backend in ("rust", "cpp"):
+        # Control without sustain: note releases quickly after note_off
+        with PolySynthEngine(sample_rate=sr, backend=backend) as ctrl:
+            ctrl.set_param(ParamId.WAVEFORM, 1.0)
+            ctrl.set_param(ParamId.ATTACK_SEC, 0.005)
+            ctrl.set_param(ParamId.DECAY_SEC, 0.02)
+            ctrl.set_param(ParamId.SUSTAIN_LEVEL, 0.8)
+            ctrl.set_param(ParamId.RELEASE_SEC, 0.02)
+            ctrl.set_param(ParamId.DELAY_MIX, 0.0)
+            ctrl.master_gain = 0.6
+            ctrl.note_on(60, 0.85)
+            ctrl.process(1024)
+            ctrl.note_off(60)
+            ctrl.process(4800)  # 100 ms > 20 ms release
+            ctrl_l, ctrl_r = ctrl.process(1024)
+            _, ctrl_rms = _check_finite_and_stats(ctrl_l, ctrl_r)
+            assert ctrl_rms < 1e-3, (
+                f"Expected note to decay without sustain on {backend}, got rms={ctrl_rms:.4e}"
+            )
+
+        # With CC64 sustain pedal down: note holds past note_off until set_sustain(False)
+        with PolySynthEngine(sample_rate=sr, backend=backend) as synth:
+            synth.set_param(ParamId.WAVEFORM, 1.0)
+            synth.set_param(ParamId.ATTACK_SEC, 0.005)
+            synth.set_param(ParamId.DECAY_SEC, 0.02)
+            synth.set_param(ParamId.SUSTAIN_LEVEL, 0.8)
+            synth.set_param(ParamId.RELEASE_SEC, 0.02)
+            synth.set_param(ParamId.DELAY_MIX, 0.0)
+            synth.master_gain = 0.6
+
+            synth.set_sustain(True)
+            synth.note_on(60, 0.85)
+            synth.process(1024)
+            synth.note_off(60)
+            synth.process(4800)  # 100 ms past note_off while CC64 held
+            held_l, held_r = synth.process(1024)
+            _, held_rms = _check_finite_and_stats(held_l, held_r)
+            assert held_rms > 0.02 and held_rms > ctrl_rms * 20.0, (
+                f"Expected CC64 sustain to hold note on {backend}, got held_rms={held_rms:.4f}"
+            )
+
+            # Lift sustain pedal -> voice transitions to release and decays
+            synth.set_sustain(False)
+            synth.process(4800)
+            rel_l, rel_r = synth.process(1024)
+            _, rel_rms = _check_finite_and_stats(rel_l, rel_r)
+            assert rel_rms < held_rms * 0.05, (
+                f"Expected note release after set_sustain(False) on {backend}: "
+                f"held_rms={held_rms:.4f}, rel_rms={rel_rms:.4f}"
+            )
+
+            # Verify seek_flush() fades out sustained voices + delay tail within ~10 ms
+            synth.set_param(ParamId.DELAY_MIX, 0.35)
+            synth.set_param(ParamId.RELEASE_SEC, 1.2)
+            synth.set_sustain(True)
+            synth.note_on(60, 0.85)
+            synth.note_on(64, 0.85)
+            synth.process(2048)
+            synth.seek_flush()
+            synth.process(384)  # ~8 ms fast flush window
+            flush_l, flush_r = synth.process(256)
+            flush_peak, _ = _check_finite_and_stats(flush_l, flush_r)
+            assert flush_peak < 1e-4, (
+                f"Expected seek_flush() to clear output within ~8 ms on {backend}, "
+                f"got peak={flush_peak:.4e}"
+            )
+
+            # Verify panic() immediately zeroes output (all voices, filters, delays, ramps)
+            synth.set_sustain(True)
+            synth.note_on(48, 0.9)
+            synth.note_on(55, 0.9)
+            synth.note_on(60, 0.9)
+            pre_l, pre_r = synth.process(2048)
+            _, pre_rms = _check_finite_and_stats(pre_l, pre_r)
+            assert pre_rms > 0.02
+
+            synth.panic()
+            panic_l, panic_r = synth.process(512)
+            panic_peak, _ = _check_finite_and_stats(panic_l, panic_r)
+            assert panic_peak <= 1e-7, (
+                f"Expected panic() to immediately zero output on {backend}, "
+                f"got peak={panic_peak:.4e}"
+            )
+            results[backend] = (held_rms, panic_peak)
+
+    return results
+
+
+def test_stereo_fx_engine_both_backends() -> dict[str, tuple[int, float, float]]:
+    """(i) StereoFxEngine latency > 0, bounded limiter output, and sustained 8x8 FDN Reverb tail."""
+    sr = 48_000.0
+    stats: dict[str, tuple[int, float, float]] = {}
+
+    hot_frames = 2048
+    hot_l = [2.5 * math.sin(2.0 * math.pi * 220.0 * i / sr) for i in range(hot_frames)]
+    hot_r = [2.5 * math.sin(2.0 * math.pi * 330.0 * i / sr) for i in range(hot_frames)]
+
+    burst_frames = 2048
+    burst_l = [0.65 * math.sin(2.0 * math.pi * 330.0 * i / sr) for i in range(burst_frames)]
+    burst_r = [0.65 * math.sin(2.0 * math.pi * 440.0 * i / sr) for i in range(burst_frames)]
+
+    for backend in ("rust", "cpp"):
+        with StereoFxEngine(sample_rate=sr, max_block_size=512, backend=backend) as fx:
+            latency = fx.latency_samples
+            tail = fx.tail_samples
+            assert latency > 0, f"Expected lookahead latency_samples > 0 on {backend}, got {latency}"
+            assert tail > 0, f"Expected tail_samples > 0 on {backend}, got {tail}"
+
+            # 1. Verify lookahead brickwall limiter ceiling bounds hot input (+8 dBFS -> <= -3 dBFS)
+            fx.set_param(FxParamId.CHORUS_MIX, 0.0)
+            fx.set_param(FxParamId.PHASER_MIX, 0.0)
+            fx.set_param(FxParamId.COMP_THRESH_DB, -12.0)
+            fx.set_param(FxParamId.COMP_RATIO, 4.0)
+            fx.set_param(FxParamId.LIMITER_CEILING_DB, -3.0)
+            fx.set_param(FxParamId.REVERB_MIX, 0.0)
+
+            lim_l, lim_r = fx.process(hot_l, hot_r)
+            assert len(lim_l) == len(lim_r) == hot_frames
+            lim_peak, lim_rms = _check_finite_and_stats(lim_l, lim_r)
+            assert lim_rms > 0.02, f"Limiter output silent on {backend}: rms={lim_rms:.4f}"
+            assert lim_peak <= 0.85, (
+                f"Expected -3 dB (~0.708) brickwall limiter bound on {backend}, "
+                f"got peak={lim_peak:.4f} from 2.5 input"
+            )
+
+            # 2. Verify full chain + sustained 8x8 FDN Reverb tail energy after dry input stops
+            fx.reset()
+            fx.set_param(StereoFxEngine.CHORUS_MIX, 0.25)
+            fx.set_param(StereoFxEngine.PHASER_MIX, 0.15)
+            fx.set_param(StereoFxEngine.COMP_THRESH_DB, -10.0)
+            fx.set_param(StereoFxEngine.COMP_RATIO, 3.0)
+            fx.set_param(StereoFxEngine.LIMITER_CEILING_DB, -0.5)
+            fx.set_param(StereoFxEngine.REVERB_MIX, 0.55)
+            fx.set_param(StereoFxEngine.REVERB_DECAY, 0.85)
+            fx.set_param(StereoFxEngine.REVERB_DAMPING, 0.30)
+
+            wet_l, wet_r = fx.process(burst_l, burst_r)
+            wet_peak, wet_rms = _check_finite_and_stats(wet_l, wet_r)
+            assert wet_rms > 0.01 and wet_peak <= 1.05
+
+            # Flush lookahead dry buffer first, then measure pure 8x8 FDN Reverb tail energy
+            flush_zeros = [0.0] * (latency + 512)
+            fx.process(flush_zeros, flush_zeros)
+
+            zeros_4k = [0.0] * 4096
+            tail_l, tail_r = fx.process(zeros_4k, zeros_4k)
+            tail_peak, tail_rms = _check_finite_and_stats(tail_l, tail_r)
+            assert tail_rms > 1e-4, (
+                f"Expected sustained 8x8 FDN Reverb tail energy after dry input stopped on "
+                f"{backend}, got tail_rms={tail_rms:.4e}"
+            )
+            assert tail_peak <= 1.05
+
+            # Verify FDN reverb tail decays stably over subsequent silence
+            zeros_12k = [0.0] * 12_288
+            late_l, late_r = fx.process(zeros_12k, zeros_12k)
+            _, late_rms = _check_finite_and_stats(late_l, late_r)
+            assert late_rms < tail_rms, (
+                f"Expected FDN reverb tail to decay on {backend}: "
+                f"tail_rms={tail_rms:.4e}, late_rms={late_rms:.4e}"
+            )
+            stats[backend] = (latency, lim_peak, tail_rms)
+
+    return stats
+
+
+def test_sample_zone_player_both_backends() -> dict[str, tuple[int, float, float]]:
+    """(j) SampleZonePlayer [start_frame, end_frame) slicing, choke groups, and 0% velocity gain."""
+    sr = 48_000.0
+    stats: dict[str, tuple[int, float, float]] = {}
+
+    # 500-frame source buffer with sentinels outside half-open slice [100, 300) (exact 200 frames)
+    src_l = [0.95] * 100 + [0.50] * 200 + [-0.95] * 200
+    src_r = [0.95] * 100 + [0.25] * 200 + [-0.95] * 200
+
+    # Open vs closed hi-hat pads sharing choke_group=1
+    open_hat = [0.6 * math.sin(2.0 * math.pi * 820.0 * i / sr) for i in range(4000)]
+    closed_hat = [0.35 * math.sin(2.0 * math.pi * 1900.0 * i / sr) for i in range(80)]
+
+    for backend in ("rust", "cpp"):
+        with SampleZonePlayer(sample_rate=sr, max_block_size=256, backend=backend) as sampler:
+            # 1. Exact [100, 300) window slicing + velocity_sensitivity=0.0 fixed-receiver-volume
+            sampler.load_zone(
+                midi_key=36,
+                pcm_l=src_l,
+                pcm_r=src_r,
+                start_frame=100,
+                end_frame=300,
+                one_shot=True,
+                choke_group=0,
+                velocity_sensitivity=0.0,
+                fade_in_frames=0,
+                fade_out_frames=0,
+            )
+
+            sampler.note_on(36, 0.25)
+            v25_l, v25_r = sampler.process(256)
+            _check_finite_and_stats(v25_l, v25_r)
+
+            active_indices = [i for i, x in enumerate(v25_l) if abs(x) > 1e-5]
+            assert len(active_indices) == 200 and active_indices[0] == 0 and active_indices[-1] == 199, (
+                f"Expected exact 200-frame [100, 300) slice on {backend}, "
+                f"got {len(active_indices)} active frames"
+            )
+            for i in range(200):
+                assert abs(v25_l[i] - 0.50) < 1e-4 and abs(v25_r[i] - 0.25) < 1e-4, (
+                    f"Slice sample mismatch at frame {i} on {backend}: ({v25_l[i]}, {v25_r[i]})"
+                )
+            for i in range(200, 256):
+                assert abs(v25_l[i]) < 1e-6 and abs(v25_r[i]) < 1e-6, (
+                    f"Non-zero sample past end_frame at {i} on {backend}: ({v25_l[i]}, {v25_r[i]})"
+                )
+
+            # Trigger again at velocity=1.0: velocity_sensitivity=0.0 must match velocity=0.25!
+            sampler.note_on(36, 1.0)
+            v100_l, v100_r = sampler.process(256)
+            _check_finite_and_stats(v100_l, v100_r)
+            max_vel_diff = max(
+                max(abs(a - b) for a, b in zip(v25_l, v100_l)),
+                max(abs(a - b) for a, b in zip(v25_r, v100_r)),
+            )
+            assert max_vel_diff < 1e-6, (
+                f"velocity_sensitivity=0.0 violated fixed-receiver-volume contract on {backend}: "
+                f"max_diff(vel=0.25 vs 1.0)={max_vel_diff:.3e}"
+            )
+
+            # 2. Choke-group silencing when a second pad in choke_group=1 fires
+            sampler.load_zone(
+                midi_key=42,
+                pcm_l=open_hat,
+                pcm_r=open_hat,
+                start_frame=0,
+                end_frame=4000,
+                one_shot=True,
+                choke_group=1,
+                velocity_sensitivity=0.0,
+            )
+            sampler.load_zone(
+                midi_key=44,
+                pcm_l=closed_hat,
+                pcm_r=closed_hat,
+                start_frame=0,
+                end_frame=80,
+                one_shot=True,
+                choke_group=1,
+                velocity_sensitivity=0.0,
+            )
+
+            sampler.note_on(42, 0.9)
+            pre_l, pre_r = sampler.process(256)
+            _, pre_rms = _check_finite_and_stats(pre_l, pre_r)
+            assert pre_rms > 0.15, f"Expected audible open hat on {backend}, got rms={pre_rms:.4f}"
+
+            # Fire closed hat in choke_group=1 -> chokes open hat cleanly (~3 ms fast-kill ramp)
+            sampler.note_on(44, 0.9)
+            trans_l, trans_r = sampler.process(400)
+            trans_peak, _ = _check_finite_and_stats(trans_l, trans_r)
+            assert trans_peak < 1.5
+
+            # Open hat had >3300 frames remaining, so without choke it would ring loudly; verify silent!
+            post_l, post_r = sampler.process(512)
+            post_peak, _ = _check_finite_and_stats(post_l, post_r)
+            assert post_peak < 1e-5, (
+                f"Expected choke_group=1 to silence choked pad on {backend}, "
+                f"got post_peak={post_peak:.3e}"
+            )
+            stats[backend] = (len(active_indices), max_vel_diff, post_peak)
+
+    return stats
+
+
 def main() -> None:
     sweep_diff = test_cpp_vs_rust_automated_cutoff_sweep_parity()
     peak, rms = test_render_engine_timed_chord_and_bounds()
@@ -491,6 +770,9 @@ def main() -> None:
     wav_frames, wav_bytes = test_streaming_wav_writer()
     unison_spreads = test_unison_stereo_rendering_both_backends()
     mpe_diffs = test_mpe_note_expression_both_backends()
+    sustain_stats = test_sustain_pedal_and_panic_both_backends()
+    fx_stats = test_stereo_fx_engine_both_backends()
+    sampler_stats = test_sample_zone_player_both_backends()
 
     print("[PASS] Python DSP quality & cross-backend regression suite passed.")
     print(f"       (a) Automated cutoff/drive/Q sweep C++ vs Rust max diff = {sweep_diff:.2e}")
@@ -508,6 +790,18 @@ def main() -> None:
     print(
         f"       (g) MPE per-note expression verified (max_diff: rust={mpe_diffs['rust']:.3f}, "
         f"cpp={mpe_diffs['cpp']:.3f})"
+    )
+    print(
+        f"       (h) CC64 sustain & panic() verified (held_rms: rust={sustain_stats['rust'][0]:.3f}, "
+        f"cpp={sustain_stats['cpp'][0]:.3f}; panic_peak <= 1e-7)"
+    )
+    print(
+        f"       (i) StereoFxEngine & 8x8 FDN Reverb verified (latency: rust={fx_stats['rust'][0]}, "
+        f"cpp={fx_stats['cpp'][0]}; tail_rms: rust={fx_stats['rust'][2]:.4f}, cpp={fx_stats['cpp'][2]:.4f})"
+    )
+    print(
+        f"       (j) SampleZonePlayer [start,end) slice, choke group & 0% vel gain verified "
+        f"(rust={sampler_stats['rust'][0]}f, cpp={sampler_stats['cpp'][0]}f)"
     )
 
 

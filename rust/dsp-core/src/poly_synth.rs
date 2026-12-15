@@ -10,6 +10,7 @@ use crate::unison_osc::UnisonOscillator;
 
 pub const MAX_VOICES: usize = 8;
 pub const PROCESS_CHUNK_SIZE: usize = 64;
+const FAST_KILL_SECONDS: f64 = 0.003;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -90,6 +91,14 @@ struct Voice {
     pressure: f32,
     age: u64,
     active: bool,
+    sustained: bool,
+    last_out_l: f32,
+    last_out_r: f32,
+    kill_cur_l: f32,
+    kill_cur_r: f32,
+    kill_step_l: f32,
+    kill_step_r: f32,
+    kill_samples_left: u32,
 }
 
 pub struct PolySynth {
@@ -97,6 +106,9 @@ pub struct PolySynth {
     params: SynthParams,
     voices: [Voice; MAX_VOICES],
     note_counter: u64,
+    sustain_pedal: bool,
+    flush_samples_left: u32,
+    flush_total_samples: u32,
     lfo: SineLfo,
     saturator_l: OversampledSaturator,
     saturator_r: OversampledSaturator,
@@ -125,6 +137,9 @@ impl PolySynth {
             params: SynthParams::default(),
             voices: std::array::from_fn(|_| Voice::default()),
             note_counter: 0,
+            sustain_pedal: false,
+            flush_samples_left: 0,
+            flush_total_samples: 0,
             lfo: SineLfo::default(),
             saturator_l: OversampledSaturator::default(),
             saturator_r: OversampledSaturator::default(),
@@ -141,6 +156,11 @@ impl PolySynth {
         }
     }
 
+    #[inline]
+    fn fast_kill_frames(&self) -> u32 {
+        ((self.sample_rate * FAST_KILL_SECONDS).round() as u32).max(1)
+    }
+
     pub fn prepare(&mut self, sample_rate: f64, _max_block_size: usize) {
         self.sample_rate = if sample_rate > 0.0 { sample_rate } else { 48_000.0 };
         for v in &mut self.voices {
@@ -153,12 +173,20 @@ impl PolySynth {
             v.ladder_r.prepare(self.sample_rate);
             v.env.prepare(self.sample_rate);
             v.active = false;
+            v.sustained = false;
             v.midi_note = -1;
             v.base_freq = 0.0;
             v.pitch_bend_semis = 0.0;
             v.timbre = 0.0;
             v.pressure = 0.0;
             v.age = 0;
+            v.last_out_l = 0.0;
+            v.last_out_r = 0.0;
+            v.kill_cur_l = 0.0;
+            v.kill_cur_r = 0.0;
+            v.kill_step_l = 0.0;
+            v.kill_step_r = 0.0;
+            v.kill_samples_left = 0;
         }
         self.lfo.prepare(self.sample_rate);
         self.saturator_l.prepare(self.sample_rate);
@@ -186,13 +214,24 @@ impl PolySynth {
             v.ladder_r.reset();
             v.env.reset();
             v.active = false;
+            v.sustained = false;
             v.midi_note = -1;
             v.base_freq = 0.0;
             v.pitch_bend_semis = 0.0;
             v.timbre = 0.0;
             v.pressure = 0.0;
             v.age = 0;
+            v.last_out_l = 0.0;
+            v.last_out_r = 0.0;
+            v.kill_cur_l = 0.0;
+            v.kill_cur_r = 0.0;
+            v.kill_step_l = 0.0;
+            v.kill_step_r = 0.0;
+            v.kill_samples_left = 0;
         }
+        self.sustain_pedal = false;
+        self.flush_samples_left = 0;
+        self.flush_total_samples = 0;
         self.lfo.reset();
         self.saturator_l.reset();
         self.saturator_r.reset();
@@ -207,6 +246,61 @@ impl PolySynth {
         self.delay_time_smoother.reset(self.params.delay_time_sec);
         self.delay_mix_smoother.reset(self.params.delay_mix);
         self.note_counter = 0;
+    }
+
+    /// Immediate zero of all voices, filters, delays, saturators, sustain holds, and kill ramps.
+    pub fn panic(&mut self) {
+        self.reset();
+    }
+
+    /// Clears delays and sustained holds and triggers a fast ~3 ms global fade-out reset.
+    pub fn seek_flush(&mut self) {
+        self.sustain_pedal = false;
+        self.delay_l.reset();
+        self.delay_r.reset();
+
+        let mut any_sounding = false;
+        for v in &mut self.voices {
+            v.sustained = false;
+            if v.active {
+                v.active = false;
+                v.env.note_off();
+            }
+            if v.env.is_active() || v.kill_samples_left > 0 {
+                any_sounding = true;
+            }
+        }
+
+        if any_sounding {
+            let ramp = self.fast_kill_frames();
+            self.flush_total_samples = ramp;
+            self.flush_samples_left = ramp;
+        } else {
+            self.saturator_l.reset();
+            self.saturator_r.reset();
+            self.flush_samples_left = 0;
+            self.flush_total_samples = 0;
+        }
+    }
+
+    /// MIDI CC64 sustain-pedal state machine.
+    /// Notes receiving `note_off` while `down` is true are held in `sustained` until lifted.
+    pub fn set_sustain_pedal(&mut self, down: bool) {
+        self.sustain_pedal = down;
+        if !down {
+            for v in &mut self.voices {
+                if v.sustained {
+                    v.sustained = false;
+                    v.active = false;
+                    v.env.note_off();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn sustain_pedal(&self) -> bool {
+        self.sustain_pedal
     }
 
     pub fn params(&self) -> SynthParams {
@@ -244,14 +338,62 @@ impl PolySynth {
             self.note_off(midi_note);
             return;
         }
-        // Release-stage-first voice stealing:
-        // 1) idle voice
-        // 2) releasing voice with lowest envelope level (oldest tie-breaker)
-        // 3) oldest active voice
+
+        let ramp_frames = self.fast_kill_frames();
+
+        // If a global seek_flush fade is still in progress when a new note starts, convert
+        // remaining active voices into per-voice fast-kill ramps so the new note is unattenuated.
+        if self.flush_samples_left > 0 {
+            let flush_gain = if self.flush_total_samples > 0 {
+                self.flush_samples_left as f32 / self.flush_total_samples as f32
+            } else {
+                0.0
+            };
+            for v in &mut self.voices {
+                let prev_l = ((if v.env.is_active() { v.last_out_l } else { 0.0 })
+                    + (if v.kill_samples_left > 0 { v.kill_cur_l } else { 0.0 }))
+                    * flush_gain;
+                let prev_r = ((if v.env.is_active() { v.last_out_r } else { 0.0 })
+                    + (if v.kill_samples_left > 0 { v.kill_cur_r } else { 0.0 }))
+                    * flush_gain;
+                v.osc.reset(0.0);
+                v.filter_l.reset();
+                v.filter_r.reset();
+                v.ladder_l.reset();
+                v.ladder_r.reset();
+                v.env.reset();
+                v.active = false;
+                v.sustained = false;
+                v.last_out_l = 0.0;
+                v.last_out_r = 0.0;
+                if prev_l != 0.0 || prev_r != 0.0 {
+                    v.kill_cur_l = prev_l;
+                    v.kill_cur_r = prev_r;
+                    v.kill_step_l = prev_l / (ramp_frames as f32);
+                    v.kill_step_r = prev_r / (ramp_frames as f32);
+                    v.kill_samples_left = ramp_frames;
+                } else {
+                    v.kill_cur_l = 0.0;
+                    v.kill_cur_r = 0.0;
+                    v.kill_step_l = 0.0;
+                    v.kill_step_r = 0.0;
+                    v.kill_samples_left = 0;
+                }
+            }
+            self.flush_samples_left = 0;
+            self.flush_total_samples = 0;
+        }
+
+        // Voice allocation order:
+        // 0) Active/sustained retrigger of the same MIDI key
+        // 1) Idle voice (!v.env.is_active())
+        // 2) Releasing voice with lowest envelope level (oldest tie-breaker)
+        // 3) Oldest active voice
         let chosen_idx = self
             .voices
             .iter()
-            .position(|v| !v.env.is_active())
+            .position(|v| (v.active || v.sustained) && v.midi_note == midi_note)
+            .or_else(|| self.voices.iter().position(|v| !v.env.is_active()))
             .or_else(|| {
                 self.voices
                     .iter()
@@ -277,6 +419,31 @@ impl PolySynth {
         self.note_counter += 1;
         let freq = 440.0 * 2.0_f64.powf((midi_note as f64 - 69.0) / 12.0);
         let v = &mut self.voices[chosen_idx];
+
+        // Capture ~3 ms fast-kill crossfade ramp ONLY when stealing/retriggering a sounding slot.
+        // Idle voices leave `kill_samples_left == 0` so non-stolen output stays bit-identical.
+        if v.env.is_active() || v.kill_samples_left > 0 {
+            let prev_l = (if v.env.is_active() { v.last_out_l } else { 0.0 })
+                + (if v.kill_samples_left > 0 { v.kill_cur_l } else { 0.0 });
+            let prev_r = (if v.env.is_active() { v.last_out_r } else { 0.0 })
+                + (if v.kill_samples_left > 0 { v.kill_cur_r } else { 0.0 });
+            if prev_l != 0.0 || prev_r != 0.0 {
+                v.kill_cur_l = prev_l;
+                v.kill_cur_r = prev_r;
+                v.kill_step_l = prev_l / (ramp_frames as f32);
+                v.kill_step_r = prev_r / (ramp_frames as f32);
+                v.kill_samples_left = ramp_frames;
+            } else {
+                v.kill_cur_l = 0.0;
+                v.kill_cur_r = 0.0;
+                v.kill_step_l = 0.0;
+                v.kill_step_r = 0.0;
+                v.kill_samples_left = 0;
+            }
+        }
+
+        v.last_out_l = 0.0;
+        v.last_out_r = 0.0;
         v.midi_note = midi_note;
         v.base_freq = freq;
         v.velocity = velocity.clamp(0.0, 1.0);
@@ -285,6 +452,7 @@ impl PolySynth {
         v.pressure = 0.0;
         v.age = self.note_counter;
         v.active = true;
+        v.sustained = false;
         v.osc.set_waveform(self.params.waveform);
         v.osc.set_unison(self.params.unison_voices, self.params.unison_detune_cents);
         v.osc.set_frequency(freq);
@@ -305,8 +473,13 @@ impl PolySynth {
     pub fn note_off(&mut self, midi_note: i32) {
         for v in &mut self.voices {
             if v.active && v.midi_note == midi_note {
-                v.env.note_off();
                 v.active = false;
+                if self.sustain_pedal {
+                    v.sustained = true;
+                } else {
+                    v.sustained = false;
+                    v.env.note_off();
+                }
             }
         }
     }
@@ -365,7 +538,19 @@ impl PolySynth {
             let (dry_l, dry_r) = if !stereo_unison {
                 let mut sum = 0.0_f32;
                 for v in &mut self.voices {
+                    if v.kill_samples_left > 0 {
+                        sum += v.kill_cur_l;
+                        v.kill_cur_l -= v.kill_step_l;
+                        v.kill_cur_r -= v.kill_step_r;
+                        v.kill_samples_left -= 1;
+                        if v.kill_samples_left == 0 {
+                            v.kill_cur_l = 0.0;
+                            v.kill_cur_r = 0.0;
+                        }
+                    }
                     if !v.env.is_active() {
+                        v.last_out_l = 0.0;
+                        v.last_out_r = 0.0;
                         continue;
                     }
                     let env_val = v.env.next();
@@ -375,17 +560,20 @@ impl PolySynth {
                     let octaves = env_val * env_amt * 4.0 + lfo_mod + v.timbre * 2.0;
                     let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
                     let voice_q = (q + v.pressure * 3.0).clamp(0.5, 12.0);
-                    match self.params.filter_type {
+                    let voice_out = match self.params.filter_type {
                         FilterType::SvfLowpass => {
                             v.filter_l.set_params(mod_cutoff, voice_q);
-                            sum += v.filter_l.process_sample(raw);
+                            v.filter_l.process_sample(raw)
                         }
                         FilterType::Ladder24dB => {
                             let norm_res = ((voice_q - 0.5) / 11.5).clamp(0.0, 1.0);
                             v.ladder_l.set_params(mod_cutoff, norm_res);
-                            sum += v.ladder_l.process_sample(raw);
+                            v.ladder_l.process_sample(raw)
                         }
-                    }
+                    };
+                    v.last_out_l = voice_out;
+                    v.last_out_r = voice_out;
+                    sum += voice_out;
                 }
                 let dry = self.saturator_l.process_sample(sum * 0.45, drive) * gain;
                 (dry, dry)
@@ -393,7 +581,20 @@ impl PolySynth {
                 let mut sum_l = 0.0_f32;
                 let mut sum_r = 0.0_f32;
                 for v in &mut self.voices {
+                    if v.kill_samples_left > 0 {
+                        sum_l += v.kill_cur_l;
+                        sum_r += v.kill_cur_r;
+                        v.kill_cur_l -= v.kill_step_l;
+                        v.kill_cur_r -= v.kill_step_r;
+                        v.kill_samples_left -= 1;
+                        if v.kill_samples_left == 0 {
+                            v.kill_cur_l = 0.0;
+                            v.kill_cur_r = 0.0;
+                        }
+                    }
                     if !v.env.is_active() {
+                        v.last_out_l = 0.0;
+                        v.last_out_r = 0.0;
                         continue;
                     }
                     let env_val = v.env.next();
@@ -405,21 +606,23 @@ impl PolySynth {
                     let octaves = env_val * env_amt * 4.0 + lfo_mod + v.timbre * 2.0;
                     let mod_cutoff = (base_cutoff * octaves.exp2()).clamp(20.0, max_cutoff);
                     let voice_q = (q + v.pressure * 3.0).clamp(0.5, 12.0);
-                    match self.params.filter_type {
+                    let (vo_l, vo_r) = match self.params.filter_type {
                         FilterType::SvfLowpass => {
                             v.filter_l.set_params(mod_cutoff, voice_q);
                             v.filter_r.set_params(mod_cutoff, voice_q);
-                            sum_l += v.filter_l.process_sample(raw_l);
-                            sum_r += v.filter_r.process_sample(raw_r);
+                            (v.filter_l.process_sample(raw_l), v.filter_r.process_sample(raw_r))
                         }
                         FilterType::Ladder24dB => {
                             let norm_res = ((voice_q - 0.5) / 11.5).clamp(0.0, 1.0);
                             v.ladder_l.set_params(mod_cutoff, norm_res);
                             v.ladder_r.set_params(mod_cutoff, norm_res);
-                            sum_l += v.ladder_l.process_sample(raw_l);
-                            sum_r += v.ladder_r.process_sample(raw_r);
+                            (v.ladder_l.process_sample(raw_l), v.ladder_r.process_sample(raw_r))
                         }
-                    }
+                    };
+                    v.last_out_l = vo_l;
+                    v.last_out_r = vo_r;
+                    sum_l += vo_l;
+                    sum_r += vo_r;
                 }
                 let dl = self.saturator_l.process_sample(sum_l * 0.45, drive) * gain;
                 let dr = self.saturator_r.process_sample(sum_r * 0.45, drive) * gain;
@@ -432,8 +635,42 @@ impl PolySynth {
             self.delay_l.push(dry_l + delayed_r * fb);
             self.delay_r.push(dry_r + delayed_l * fb);
 
-            *l_slot = dry_l * (1.0 - mix) + delayed_l * mix;
-            *r_slot = dry_r * (1.0 - mix) + delayed_r * mix;
+            let mut out_sample_l = dry_l * (1.0 - mix) + delayed_l * mix;
+            let mut out_sample_r = dry_r * (1.0 - mix) + delayed_r * mix;
+
+            if self.flush_samples_left > 0 {
+                let g = (self.flush_samples_left - 1) as f32 / (self.flush_total_samples as f32);
+                out_sample_l *= g;
+                out_sample_r *= g;
+                self.flush_samples_left -= 1;
+                if self.flush_samples_left == 0 {
+                    self.flush_total_samples = 0;
+                    for v in &mut self.voices {
+                        v.osc.reset(0.0);
+                        v.filter_l.reset();
+                        v.filter_r.reset();
+                        v.ladder_l.reset();
+                        v.ladder_r.reset();
+                        v.env.reset();
+                        v.active = false;
+                        v.sustained = false;
+                        v.last_out_l = 0.0;
+                        v.last_out_r = 0.0;
+                        v.kill_cur_l = 0.0;
+                        v.kill_cur_r = 0.0;
+                        v.kill_step_l = 0.0;
+                        v.kill_step_r = 0.0;
+                        v.kill_samples_left = 0;
+                    }
+                    self.saturator_l.reset();
+                    self.saturator_r.reset();
+                    self.delay_l.reset();
+                    self.delay_r.reset();
+                }
+            }
+
+            *l_slot = out_sample_l;
+            *r_slot = out_sample_r;
         }
     }
 }
@@ -558,6 +795,97 @@ mod tests {
         // Now all 8 voices are active (none releasing); next note steals oldest active (voice 0, note 60)
         synth.note_on(76, 0.9);
         assert_eq!(synth.voices[0].midi_note, 76);
+    }
+
+    #[test]
+    fn anti_click_voice_steal_smooths_boundary_step() {
+        let mut synth = PolySynth::new();
+        synth.prepare(48_000.0, 256);
+        let mut p = synth.params();
+        p.waveform = Waveform::Sine;
+        p.cutoff_hz = 12_000.0;
+        p.drive = 1.0;
+        p.delay_mix = 0.0;
+        p.attack_sec = 0.002;
+        p.sustain_level = 1.0;
+        synth.set_params(p);
+
+        for n in 60..68 {
+            synth.note_on(n, 0.9);
+        }
+        let mut pre_l = [0.0_f32; 307];
+        let mut pre_r = [0.0_f32; 307];
+        synth.process(&mut pre_l, &mut pre_r);
+        let last_before_steal = pre_l[306];
+
+        // Steal all 8 active voices mid-cycle; fast-kill ramp must keep boundary step bounded
+        for n in 72..80 {
+            synth.note_on(n, 0.9);
+        }
+        assert!(synth.voices.iter().any(|v| v.kill_samples_left > 0));
+
+        let mut post_l = [0.0_f32; 256];
+        let mut post_r = [0.0_f32; 256];
+        synth.process(&mut post_l, &mut post_r);
+
+        let boundary_step = (post_l[0] - last_before_steal).abs();
+        assert!(
+            boundary_step < 0.12,
+            "expected smooth boundary transition on 8-voice steal, step={boundary_step}"
+        );
+        assert_eq!(synth.voices.iter().map(|v| v.kill_samples_left).sum::<u32>(), 0);
+    }
+
+    #[test]
+    fn sustain_pedal_holds_and_panic_seek_flush_silence() {
+        let mut synth = PolySynth::new();
+        synth.prepare(48_000.0, 256);
+        let mut p = synth.params();
+        p.attack_sec = 0.002;
+        p.release_sec = 0.01;
+        p.delay_mix = 0.25;
+        synth.set_params(p);
+
+        synth.set_sustain_pedal(true);
+        synth.note_on(60, 0.85);
+        let mut l = [0.0_f32; 512];
+        let mut r = [0.0_f32; 512];
+        synth.process(&mut l, &mut r);
+
+        // Key released while pedal down -> note remains sustained
+        synth.note_off(60);
+        for _ in 0..8 {
+            synth.process(&mut l, &mut r);
+        }
+        let held_rms = (l.iter().map(|x| x * x).sum::<f32>() / l.len() as f32).sqrt();
+        assert!(held_rms > 0.02, "expected CC64 sustain to hold note, held_rms={held_rms}");
+
+        // Lift pedal -> voice releases
+        synth.set_sustain_pedal(false);
+        for _ in 0..10 {
+            synth.process(&mut l, &mut r);
+        }
+        assert!(!synth.voices[0].env.is_active());
+
+        // Test seek_flush: clears delay and fades out within ~3 ms (144 frames @ 48 kHz)
+        synth.note_on(64, 0.9);
+        synth.process(&mut l, &mut r);
+        synth.seek_flush();
+        let mut flush_l = [0.0_f32; 256];
+        let mut flush_r = [0.0_f32; 256];
+        synth.process(&mut flush_l, &mut flush_r);
+        for i in 160..256 {
+            assert_eq!(flush_l[i], 0.0, "expected silence after 3ms seek_flush at sample {i}");
+            assert_eq!(flush_r[i], 0.0);
+        }
+
+        // Test panic: immediate zero on very next sample
+        synth.note_on(67, 0.9);
+        synth.process(&mut l, &mut r);
+        synth.panic();
+        synth.process(&mut l, &mut r);
+        assert!(l.iter().all(|&x| x == 0.0));
+        assert!(r.iter().all(|&x| x == 0.0));
     }
 
     #[test]

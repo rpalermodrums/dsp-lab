@@ -180,6 +180,21 @@ class PolySynthEngine:
             ]
             self._set_note_expression_fn.restype = None
 
+        self._set_sustain_fn = getattr(self._lib, "dsplab_synth_set_sustain", None)
+        if self._set_sustain_fn is not None:
+            self._set_sustain_fn.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            self._set_sustain_fn.restype = None
+
+        self._panic_fn = getattr(self._lib, "dsplab_synth_panic", None)
+        if self._panic_fn is not None:
+            self._panic_fn.argtypes = [ctypes.c_void_p]
+            self._panic_fn.restype = None
+
+        self._seek_flush_fn = getattr(self._lib, "dsplab_synth_seek_flush", None)
+        if self._seek_flush_fn is not None:
+            self._seek_flush_fn.argtypes = [ctypes.c_void_p]
+            self._seek_flush_fn.restype = None
+
     def reset(self) -> None:
         self._lib.dsplab_synth_reset(self._handle)
 
@@ -188,6 +203,22 @@ class PolySynthEngine:
 
     def note_off(self, midi_note: int) -> None:
         self._lib.dsplab_synth_note_off(self._handle, int(midi_note))
+
+    def set_sustain(self, down: bool) -> None:
+        if self._set_sustain_fn is not None:
+            self._set_sustain_fn(self._handle, 1 if down else 0)
+
+    def panic(self) -> None:
+        if self._panic_fn is not None:
+            self._panic_fn(self._handle)
+        else:
+            self.reset()
+
+    def seek_flush(self) -> None:
+        if self._seek_flush_fn is not None:
+            self._seek_flush_fn(self._handle)
+        else:
+            self.reset()
 
     def set_note_expression(
         self,

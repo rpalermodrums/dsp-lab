@@ -16,9 +16,14 @@ synth.setWaveform("saw");
 synth.setCutoff(1600);
 synth.setResonance(1.8);
 synth.setDrive(2.0);
+synth.setChorusMix(0.18);
+synth.setReverbMix(0.22);
+synth.setReverbDecay(0.72);
+synth.setSustain(true);
 for (const note of [48, 55, 59, 64]) {
   synth.noteOn(note, 0.75);
 }
+synth.noteOff(48); // held by CC64 sustain if supported by WASM build
 
 const blocks = 375; // 375 * 128 = 48,000 frames (1.0 second)
 let peak = 0;
@@ -38,6 +43,14 @@ for (let b = 0; b < blocks; b++) {
   }
 }
 const elapsedMs = performance.now() - t0;
+synth.setSustain(false);
+synth.panic();
+const postPanic = synth.renderBlock(128);
+for (let i = 0; i < postPanic.frames; i++) {
+  if (!Number.isFinite(postPanic.left[i]) || !Number.isFinite(postPanic.right[i])) {
+    throw new Error("WASM synth produced non-finite sample after panic()");
+  }
+}
 synth.dispose();
 
 if (energy <= 1.0) {

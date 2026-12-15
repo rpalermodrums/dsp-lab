@@ -10,6 +10,8 @@ export interface WasmPolySynthInstance {
   reset(): void;
   note_on(midiNote: number, velocity: number): void;
   note_off(midiNote: number): void;
+  set_sustain?(down: boolean): void;
+  panic?(): void;
   set_note_expression?(
     midiNote: number,
     pitchBendSemis: number,
@@ -22,6 +24,9 @@ export interface WasmPolySynthInstance {
   set_cutoff(hz: number): void;
   set_resonance(q: number): void;
   set_drive(drive: number): void;
+  set_reverb_mix?(mix: number): void;
+  set_reverb_decay?(decay: number): void;
+  set_chorus_mix?(mix: number): void;
   out_l_ptr(): number;
   out_r_ptr(): number;
   max_block_size(): number;
@@ -65,6 +70,18 @@ export class DspLabWasmSynth {
     this.synth.note_off(midiNote);
   }
 
+  setSustain(down: boolean): void {
+    this.synth.set_sustain?.(down);
+  }
+
+  panic(): void {
+    if (this.synth.panic) {
+      this.synth.panic();
+    } else {
+      this.synth.reset();
+    }
+  }
+
   setNoteExpression(
     midiNote: number,
     pitchBendSemis: number,
@@ -97,6 +114,18 @@ export class DspLabWasmSynth {
 
   setDrive(drive: number): void {
     this.synth.set_drive(drive);
+  }
+
+  setReverbMix(mix: number): void {
+    this.synth.set_reverb_mix?.(mix);
+  }
+
+  setReverbDecay(decay: number): void {
+    this.synth.set_reverb_decay?.(decay);
+  }
+
+  setChorusMix(mix: number): void {
+    this.synth.set_chorus_mix?.(mix);
   }
 
   renderBlock(numFrames = 128): { left: Float32Array; right: Float32Array; frames: number } {

@@ -2,9 +2,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use dsp_core::{
-    DspNode, FilterType, FixedModMatrix, KarplusStrongString, LadderFilter, ModDest, ModSource,
-    PolySynth, Series, SpectralMode, SpscRingBuffer, StftProcessor, SvfMode, TptSvf, TripleBuffer,
-    WdfDiodeClipper,
+    DspEffectProcessor, DspNode, FdnReverb8, FilterType, FixedModMatrix, KarplusStrongString,
+    LadderFilter, LookaheadCompressorLimiter, ModDest, ModSource, PolySynth, SampleZoneEngine,
+    Series, SpectralMode, SpscRingBuffer, StereoChorus, StereoPhaser, StftProcessor, SvfMode,
+    TptSvf, TripleBuffer, WdfDiodeClipper,
 };
 
 struct CountingAlloc;
@@ -317,6 +318,153 @@ fn rt_mpe_note_expression_zero_alloc() {
         synth.note_off(64);
         synth.process(&mut out_l, &mut out_r);
     });
+    assert!(out_l.iter().all(|x| x.is_finite()));
+    assert!(out_r.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn rt_poly_synth_voice_steal_sustain_and_seek_flush_zero_alloc() {
+    let mut synth = PolySynth::new();
+    synth.prepare(48_000.0, 256);
+
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+
+    assert_no_alloc("PolySynth voice-steal crossfade + CC64 sustain + seek_flush + panic", || {
+        synth.set_sustain_pedal(true);
+        // Fill 8 voices and hold via CC64 sustain
+        for n in 60..68 {
+            synth.note_on(n, 0.85);
+        }
+        synth.process(&mut out_l, &mut out_r);
+        for n in 60..68 {
+            synth.note_off(n);
+        }
+        synth.process(&mut out_l, &mut out_r);
+
+        // Steal all 8 sustained voices (triggers 3 ms fast-kill ramps)
+        for n in 72..80 {
+            synth.note_on(n, 0.9);
+        }
+        synth.process(&mut out_l, &mut out_r);
+
+        // Release pedal and flush seek
+        synth.set_sustain_pedal(false);
+        synth.seek_flush();
+        synth.process(&mut out_l, &mut out_r);
+
+        // Retrigger during/after flush and panic
+        synth.note_on(60, 0.8);
+        synth.process(&mut out_l, &mut out_r);
+        synth.panic();
+        synth.process(&mut out_l, &mut out_r);
+    });
+    assert!(out_l.iter().all(|&x| x == 0.0));
+    assert!(out_r.iter().all(|&x| x == 0.0));
+}
+
+#[test]
+fn rt_fdn_reverb_chorus_limiter_and_fx_processor_zero_alloc() {
+    let mut reverb = FdnReverb8::new();
+    reverb.prepare(48_000.0);
+    let mut chorus = StereoChorus::new();
+    chorus.prepare(48_000.0);
+    let mut phaser = StereoPhaser::new();
+    phaser.prepare(48_000.0);
+    let mut limiter = LookaheadCompressorLimiter::new();
+    limiter.prepare(48_000.0);
+    let mut fx = DspEffectProcessor::new();
+    fx.prepare(48_000.0, 256);
+
+    let mut in_l = [0.0_f32; 256];
+    let mut in_r = [0.0_f32; 256];
+    for i in 0..256 {
+        in_l[i] = ((i as f32) * 0.09).sin() * 1.4;
+        in_r[i] = ((i as f32) * 0.11).cos() * 1.4;
+    }
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+
+    assert_no_alloc("FdnReverb8::process_stereo + DspNode::process_block", || {
+        reverb.set_mix(0.4);
+        reverb.set_decay(0.86);
+        reverb.set_damping(0.35);
+        for _ in 0..8 {
+            reverb.process_stereo(&in_l, &in_r, &mut out_l, &mut out_r);
+            reverb.process_block(&mut out_l);
+        }
+    });
+
+    assert_no_alloc("StereoChorus & StereoPhaser::process_stereo", || {
+        chorus.set_mix(0.35);
+        phaser.set_mix(0.3);
+        for _ in 0..8 {
+            chorus.process_stereo(&in_l, &in_r, &mut out_l, &mut out_r);
+            phaser.process_stereo_in_place(&mut out_l, &mut out_r);
+        }
+    });
+
+    assert_no_alloc("LookaheadCompressorLimiter::process_stereo + sidechain", || {
+        limiter.set_threshold_db(-14.0);
+        limiter.set_ratio(6.0);
+        limiter.set_ceiling_db(-0.5);
+        for _ in 0..8 {
+            limiter.process_stereo(&in_l, &in_r, &mut out_l, &mut out_r);
+            limiter.process_stereo_sidechain(&in_l, &in_r, &in_r, &in_l, &mut out_l, &mut out_r);
+        }
+    });
+
+    assert_no_alloc("DspEffectProcessor::set_param + process", || {
+        for pid in 0..8 {
+            fx.set_param(pid, 0.3);
+        }
+        fx.set_param(2, -12.0);
+        fx.set_param(3, 4.0);
+        fx.set_param(4, -0.5);
+        for _ in 0..8 {
+            fx.process(&in_l, &in_r, &mut out_l, &mut out_r);
+        }
+    });
+
+    assert!(out_l.iter().all(|x| x.is_finite()));
+    assert!(out_r.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn rt_sample_zone_engine_note_on_choke_and_process_zero_alloc() {
+    let mut sampler = SampleZoneEngine::new();
+    sampler.prepare(48_000.0, 256);
+
+    let pcm_a: Vec<f32> = (0..2048).map(|i| ((i as f32) * 0.08).sin() * 0.7).collect();
+    let pcm_b: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.19).sin() * 0.5).collect();
+
+    sampler
+        .load_zone(36, &pcm_a, &pcm_a, 0, 2048, true, 0, 0.0, 0, 0)
+        .unwrap();
+    sampler
+        .load_zone(46, &pcm_a, &pcm_a, 100, 1900, true, 1, 0.5, 16, 16)
+        .unwrap();
+    sampler
+        .load_zone(42, &pcm_b, &pcm_b, 0, 512, false, 1, 1.0, 0, 8)
+        .unwrap();
+    sampler.set_zone_pitch_ratio(46, 1.05);
+
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+
+    assert_no_alloc("SampleZoneEngine note_on + choke + note_off + process", || {
+        for _ in 0..6 {
+            sampler.note_on(36, 0.8);
+            sampler.note_on(46, 0.9);
+            sampler.process(&mut out_l, &mut out_r);
+            // Choke open hat (46) with closed hat (42) in choke group 1
+            sampler.note_on(42, 0.75);
+            sampler.process(&mut out_l, &mut out_r);
+            sampler.note_off(42);
+            sampler.process(&mut out_l, &mut out_r);
+        }
+    });
+
     assert!(out_l.iter().all(|x| x.is_finite()));
     assert!(out_r.iter().all(|x| x.is_finite()));
 }

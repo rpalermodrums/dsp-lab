@@ -78,6 +78,21 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
       switch (m.type) {
         case "noteOn": this.synth.note_on(m.note, m.velocity ?? 0.8); break;
         case "noteOff": this.synth.note_off(m.note); break;
+        case "sustain":
+          this.synth.set_sustain?.(Boolean(m.down ?? m.value));
+          break;
+        case "midiCC":
+          if (m.cc === 64) {
+            this.synth.set_sustain?.(Number(m.value) >= 64);
+          }
+          break;
+        case "panic":
+          if (typeof this.synth.panic === "function") {
+            this.synth.panic();
+          } else {
+            this.synth.reset();
+          }
+          break;
         case "noteExpression":
           this.synth.set_note_expression?.(
             m.note,
@@ -97,6 +112,9 @@ class DspLabWorkletProcessor extends AudioWorkletProcessor {
         case "lfoDepth": this.synth.set_lfo_depth(m.value); break;
         case "drive": this.synth.set_drive(m.value); break;
         case "delayMix": this.synth.set_delay_mix(m.value); break;
+        case "reverbMix": this.synth.set_reverb_mix?.(m.value); break;
+        case "reverbDecay": this.synth.set_reverb_decay?.(m.value); break;
+        case "chorusMix": this.synth.set_chorus_mix?.(m.value); break;
         case "gain": this.synth.set_master_gain(m.value); break;
         case "spectralMode": this.synth.set_spectral_mode(m.value); break;
         case "spectralThreshold": this.synth.set_spectral_threshold(m.value); break;

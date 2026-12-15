@@ -1,13 +1,25 @@
 #include <cmath>
 
 #include "dsplab/c_api.h"
+#include "dsplab/fx_processor.hpp"
 #include "dsplab/poly_synth.hpp"
+#include "dsplab/sample_zone_engine.hpp"
 
 struct dsplab_synth {
   dsplab::PolySynth impl;
 };
 
+struct dsplab_fx {
+  dsplab::DspEffectProcessor impl;
+};
+
+struct dsplab_sampler {
+  dsplab::SampleZoneEngine impl;
+};
+
 extern "C" {
+
+/* ---- PolySynth ---- */
 
 dsplab_synth_t* dsplab_synth_create(double sample_rate, size_t max_block_size) {
   auto* s = new dsplab_synth();
@@ -36,6 +48,18 @@ void dsplab_synth_set_note_expression(dsplab_synth_t* synth, int32_t midi_note,
   if (synth) {
     synth->impl.setNoteExpression(static_cast<int>(midi_note), pitch_bend_semis, timbre, pressure);
   }
+}
+
+void dsplab_synth_set_sustain(dsplab_synth_t* synth, int32_t pedal_down) {
+  if (synth) synth->impl.setSustainPedal(pedal_down != 0);
+}
+
+void dsplab_synth_panic(dsplab_synth_t* synth) {
+  if (synth) synth->impl.panic();
+}
+
+void dsplab_synth_seek_flush(dsplab_synth_t* synth) {
+  if (synth) synth->impl.seekFlush();
 }
 
 void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, float value) {
@@ -75,6 +99,78 @@ void dsplab_synth_set_param(dsplab_synth_t* synth, dsplab_param_id_t param, floa
 void dsplab_synth_process(dsplab_synth_t* synth, float* out_l, float* out_r, size_t num_frames) {
   if (synth && out_l && out_r) {
     synth->impl.process(out_l, out_r, num_frames);
+  }
+}
+
+/* ---- 2-in/2-out Stereo FX Processor ---- */
+
+dsplab_fx_t* dsplab_fx_create(double sample_rate, size_t max_block_size) {
+  auto* fx = new dsplab_fx();
+  fx->impl.prepare(sample_rate, max_block_size);
+  return fx;
+}
+
+void dsplab_fx_destroy(dsplab_fx_t* fx) {
+  delete fx;
+}
+
+void dsplab_fx_reset(dsplab_fx_t* fx) {
+  if (fx) fx->impl.reset();
+}
+
+void dsplab_fx_set_param(dsplab_fx_t* fx, uint32_t param_id, float value) {
+  if (fx) fx->impl.setParam(param_id, value);
+}
+
+size_t dsplab_fx_latency_samples(const dsplab_fx_t* fx) {
+  return fx ? fx->impl.latencySamples() : 0;
+}
+
+size_t dsplab_fx_tail_samples(const dsplab_fx_t* fx) {
+  return fx ? fx->impl.tailSamples() : 0;
+}
+
+void dsplab_fx_process(dsplab_fx_t* fx, const float* in_l, const float* in_r,
+                       float* out_l, float* out_r, size_t num_frames) {
+  if (fx && in_l && in_r && out_l && out_r) {
+    fx->impl.process(in_l, in_r, out_l, out_r, num_frames);
+  }
+}
+
+/* ---- Frame-Accurate Sample-Zone Playback Engine ---- */
+
+dsplab_sampler_t* dsplab_sampler_create(double sample_rate, size_t max_block_size) {
+  auto* s = new dsplab_sampler();
+  s->impl.prepare(sample_rate, max_block_size);
+  return s;
+}
+
+void dsplab_sampler_destroy(dsplab_sampler_t* s) {
+  delete s;
+}
+
+int32_t dsplab_sampler_load_zone(dsplab_sampler_t* s, int32_t midi_key, const float* pcm_l,
+                                 const float* pcm_r, size_t total_frames, size_t start_frame,
+                                 size_t end_frame, int32_t one_shot, int32_t choke_group,
+                                 float velocity_sensitivity, size_t fade_in_frames,
+                                 size_t fade_out_frames) {
+  if (!s) return -1;
+  return s->impl.loadZone(midi_key, pcm_l, pcm_r, total_frames, start_frame, end_frame,
+                          one_shot != 0, choke_group, velocity_sensitivity, fade_in_frames,
+                          fade_out_frames);
+}
+
+void dsplab_sampler_note_on(dsplab_sampler_t* s, int32_t midi_key, float velocity) {
+  if (s) s->impl.noteOn(midi_key, velocity);
+}
+
+void dsplab_sampler_note_off(dsplab_sampler_t* s, int32_t midi_key) {
+  if (s) s->impl.noteOff(midi_key);
+}
+
+void dsplab_sampler_process(dsplab_sampler_t* s, float* out_l, float* out_r, size_t num_frames) {
+  if (s && out_l && out_r) {
+    s->impl.process(out_l, out_r, num_frames);
   }
 }
 

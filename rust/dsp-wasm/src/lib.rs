@@ -1,4 +1,6 @@
-use dsp_core::{FilterType, PolySynth, SpectralMode, StftProcessor, Waveform};
+use dsp_core::{
+    FdnReverb8, FilterType, PolySynth, SpectralMode, StereoChorus, StftProcessor, Waveform,
+};
 use wasm_bindgen::prelude::*;
 
 /// Exposes the WASM linear memory so JS/TS can construct zero-copy Float32Array views.
@@ -7,13 +9,16 @@ pub fn wasm_memory() -> JsValue {
     wasm_bindgen::memory()
 }
 
-/// Zero-GC WASM synth + stereo STFT spectral FX handle for TypeScript / WebAudio AudioWorklet.
+/// Zero-GC WASM synth + stereo STFT spectral FX + StereoChorus + 8x8 FDN Reverb handle
+/// for TypeScript / WebAudio AudioWorklet.
 #[wasm_bindgen]
 pub struct WasmPolySynth {
     synth: PolySynth,
     stft_l: StftProcessor,
     stft_r: StftProcessor,
     spectral_enabled: bool,
+    chorus: StereoChorus,
+    reverb: FdnReverb8,
     out_l: Vec<f32>,
     out_r: Vec<f32>,
 }
@@ -25,11 +30,23 @@ impl WasmPolySynth {
         let cap = max_block_size.max(128);
         let mut synth = PolySynth::new();
         synth.prepare(sample_rate, cap);
+
+        let mut chorus = StereoChorus::new();
+        chorus.prepare(sample_rate);
+        chorus.set_mix(0.0);
+
+        let mut reverb = FdnReverb8::new();
+        reverb.prepare(sample_rate);
+        reverb.set_mix(0.0);
+        reverb.set_decay(0.82);
+
         Self {
             synth,
             stft_l: StftProcessor::new(),
             stft_r: StftProcessor::new(),
             spectral_enabled: false,
+            chorus,
+            reverb,
             out_l: vec![0.0; cap],
             out_r: vec![0.0; cap],
         }
@@ -39,6 +56,20 @@ impl WasmPolySynth {
         self.synth.reset();
         self.stft_l.reset();
         self.stft_r.reset();
+        self.chorus.reset();
+        self.reverb.reset();
+    }
+
+    pub fn panic(&mut self) {
+        self.synth.panic();
+        self.stft_l.reset();
+        self.stft_r.reset();
+        self.chorus.reset();
+        self.reverb.reset();
+    }
+
+    pub fn set_sustain(&mut self, down: bool) {
+        self.synth.set_sustain_pedal(down);
     }
 
     pub fn note_on(&mut self, midi_note: i32, velocity: f32) {
@@ -121,6 +152,26 @@ impl WasmPolySynth {
         self.synth.set_params(p);
     }
 
+    pub fn set_chorus_mix(&mut self, mix: f32) {
+        let clamped = mix.clamp(0.0, 1.0);
+        if clamped == 0.0 && self.chorus.mix() > 0.0 {
+            self.chorus.reset();
+        }
+        self.chorus.set_mix(clamped);
+    }
+
+    pub fn set_reverb_mix(&mut self, mix: f32) {
+        let clamped = mix.clamp(0.0, 1.0);
+        if clamped == 0.0 && self.reverb.mix() > 0.0 {
+            self.reverb.reset();
+        }
+        self.reverb.set_mix(clamped);
+    }
+
+    pub fn set_reverb_decay(&mut self, decay: f32) {
+        self.reverb.set_decay(decay);
+    }
+
     pub fn set_master_gain(&mut self, gain: f32) {
         let mut p = self.synth.params();
         p.master_gain = gain;
@@ -170,6 +221,14 @@ impl WasmPolySynth {
         if self.spectral_enabled {
             self.stft_l.process_block(&mut self.out_l[..n]);
             self.stft_r.process_block(&mut self.out_r[..n]);
+        }
+        if self.chorus.mix() > 0.0 {
+            self.chorus
+                .process_stereo_in_place(&mut self.out_l[..n], &mut self.out_r[..n]);
+        }
+        if self.reverb.mix() > 0.0 {
+            self.reverb
+                .process_stereo_in_place(&mut self.out_l[..n], &mut self.out_r[..n]);
         }
         n
     }

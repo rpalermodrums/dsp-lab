@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DspLab Synth — Rust WASM AudioWorklet + STFT Spectral FX</title>
+  <title>DspLab Synth — Rust WASM AudioWorklet + 8x8 FDN Reverb + STFT Spectral FX</title>
   <style>
     :root {
       --bg: #0f1218;
@@ -23,7 +23,7 @@
       color: var(--text);
       padding: 20px;
     }
-    .wrap { max-width: 1020px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
     .header {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
       background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px;
@@ -47,7 +47,7 @@
     .toolbar-label {
       font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
     }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(245px, 1fr)); gap: 14px; }
     .card {
       background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px;
       display: flex; flex-direction: column; gap: 10px;
@@ -132,7 +132,7 @@
     <div class="header">
       <div>
         <div class="title">DSPLAB SYNTH — RUST WASM AUDIOWORKLET</div>
-        <div class="sub">8-Voice PolyBLEP · TPT SVF &amp; ZDF Ladder 24dB · 2x Oversampled Drive · 512-pt STFT Spectral FX</div>
+        <div class="sub">8-Voice PolyBLEP · Anti-Click Voice Steal · CC64 Sustain · 8x8 FDN Reverb &amp; Stereo Chorus · 512-pt STFT Spectral FX</div>
       </div>
       <div style="display:flex; align-items:center; flex-wrap:wrap; gap:10px;">
         <span id="scope-badge" class="scope-badge analyser">AnalyserNode</span>
@@ -153,7 +153,7 @@
       </div>
       <div class="toolbar-group">
         <button id="btn-midi" class="btn secondary">🎹 Connect MIDI</button>
-        <span id="midi-status" class="midi-status">MIDI: Off (CC74 Cutoff · CC71 Q · Pitch Bend · Aftertouch)</span>
+        <span id="midi-status" class="midi-status">MIDI: Off (CC64 Sustain · CC74 Cutoff · CC71 Q · Pitch Bend · Aftertouch)</span>
       </div>
     </div>
 
@@ -250,17 +250,37 @@
           Tip: Play a chord, then switch Spectral Mode to <strong>Spectral Freeze</strong> to lock the harmonics into an infinite drone.
         </div>
       </div>
+
+      <div class="card">
+        <h2>4. 8x8 FDN Reverb &amp; Stereo Chorus</h2>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>8x8 FDN Reverb Mix</span><span class="ctrl-val" id="v-reverbMix">22%</span></div>
+          <input id="p-reverbMix" type="range" min="0" max="1" step="0.01" value="0.22" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>FDN Reverb Decay</span><span class="ctrl-val" id="v-reverbDecay">72%</span></div>
+          <input id="p-reverbDecay" type="range" min="0.1" max="0.95" step="0.01" value="0.72" />
+        </div>
+        <div class="ctrl">
+          <div class="ctrl-top"><span>Stereo Chorus Mix</span><span class="ctrl-val" id="v-chorusMix">18%</span></div>
+          <input id="p-chorusMix" type="range" min="0" max="1" step="0.01" value="0.18" />
+        </div>
+        <div class="sub" style="margin-top:auto;">
+          Tip: Toggle <strong>Sustain Hold</strong> (or hold <strong>Shift</strong> / MIDI <code>CC64</code>) to hold chords into the 8x8 Householder FDN space.
+        </div>
+      </div>
     </div>
 
     <!-- Chords + Interactive Keyboard -->
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <h2>Playable Keyboard (Mouse, Keys A–K, or WebMIDI)</h2>
+        <h2>Playable Keyboard (Mouse, Keys A–K, Shift Sustain, or WebMIDI)</h2>
         <div class="chords">
           <button class="btn secondary" data-chord="48,55,59,64">Cmaj7</button>
           <button class="btn secondary" data-chord="45,52,55,59,64">Amin9</button>
           <button class="btn secondary" data-chord="41,48,52,57">Fmaj7</button>
-          <button class="btn secondary" id="btn-panic">All Notes Off</button>
+          <button class="btn secondary" id="btn-sustain" aria-pressed="false">Sustain Hold (CC64 / Shift): Off</button>
+          <button class="btn secondary" id="btn-panic">All Notes Off / Panic</button>
         </div>
       </div>
       <div class="xy-wrap">
@@ -323,6 +343,9 @@
           lfo_depth: 0.28,
           drive: 1.6,
           delay_mix: 0.35,
+          reverb_mix: 0.34,
+          reverb_decay: 0.82,
+          chorus_mix: 0.28,
           master_gain: 0.35,
           spectral_mode: 0,
           spectral_threshold: 0.05,
@@ -344,6 +367,9 @@
           lfo_depth: 0.12,
           drive: 4.2,
           delay_mix: 0.22,
+          reverb_mix: 0.14,
+          reverb_decay: 0.58,
+          chorus_mix: 0.08,
           master_gain: 0.34,
           spectral_mode: 0,
           spectral_threshold: 0.05,
@@ -365,6 +391,9 @@
           lfo_depth: 0.18,
           drive: 1.1,
           delay_mix: 0.4,
+          reverb_mix: 0.45,
+          reverb_decay: 0.88,
+          chorus_mix: 0.24,
           master_gain: 0.38,
           spectral_mode: 2,
           spectral_threshold: 0.08,
@@ -386,6 +415,9 @@
           lfo_depth: 0.08,
           drive: 2.4,
           delay_mix: 0.2,
+          reverb_mix: 0.24,
+          reverb_decay: 0.72,
+          chorus_mix: 0.22,
           master_gain: 0.36,
           spectral_mode: 0,
           spectral_threshold: 0.05,
@@ -491,7 +523,14 @@
       document.getElementById("v-lfo").textContent = `${r.toFixed(1)} Hz · ${Math.round(d * 100)}%`;
       document.getElementById("v-spectralThreshold").textContent = Math.round(Number(document.getElementById("p-spectralThreshold").value) * 100) + "%";
       document.getElementById("v-spectralMix").textContent = Math.round(Number(document.getElementById("p-spectralMix").value) * 100) + "%";
+      document.getElementById("v-reverbMix").textContent = Math.round(Number(document.getElementById("p-reverbMix").value) * 100) + "%";
+      document.getElementById("v-reverbDecay").textContent = Math.round(Number(document.getElementById("p-reverbDecay").value) * 100) + "%";
+      document.getElementById("v-chorusMix").textContent = Math.round(Number(document.getElementById("p-chorusMix").value) * 100) + "%";
     }
+
+    let sustainLatched = false;
+    let shiftHeld = false;
+    let sustainDown = false;
 
     function syncAllParams() {
       post({ type: "waveform", value: Number(document.getElementById("p-waveform").value) });
@@ -499,6 +538,9 @@
       post({ type: "filterType", value: Number(document.getElementById("p-filterType").value) });
       setAudioParamOrPost("drive", Number(document.getElementById("p-drive").value));
       post({ type: "delayMix", value: Number(document.getElementById("p-delayMix").value) });
+      post({ type: "reverbMix", value: Number(document.getElementById("p-reverbMix").value) });
+      post({ type: "reverbDecay", value: Number(document.getElementById("p-reverbDecay").value) });
+      post({ type: "chorusMix", value: Number(document.getElementById("p-chorusMix").value) });
       setAudioParamOrPost("gain", Number(document.getElementById("p-gain").value));
       setAudioParamOrPost("cutoff", Number(document.getElementById("p-cutoff").value));
       post({ type: "resonance", value: Number(document.getElementById("p-resonance").value) });
@@ -508,6 +550,7 @@
       post({ type: "spectralMode", value: Number(document.getElementById("p-spectralMode").value) });
       post({ type: "spectralThreshold", value: Number(document.getElementById("p-spectralThreshold").value) });
       post({ type: "spectralMix", value: Number(document.getElementById("p-spectralMix").value) });
+      post({ type: "sustain", down: sustainDown });
     }
 
     const bind = (id, type, fmt, useAudioParam = false) => {
@@ -536,6 +579,9 @@
     bind("p-filterType", "filterType");
     bind("p-drive", "drive", v => (document.getElementById("v-drive").textContent = v.toFixed(1) + "x"), true);
     bind("p-delayMix", "delayMix", v => (document.getElementById("v-delayMix").textContent = Math.round(v * 100) + "%"));
+    bind("p-reverbMix", "reverbMix", v => (document.getElementById("v-reverbMix").textContent = Math.round(v * 100) + "%"));
+    bind("p-reverbDecay", "reverbDecay", v => (document.getElementById("v-reverbDecay").textContent = Math.round(v * 100) + "%"));
+    bind("p-chorusMix", "chorusMix", v => (document.getElementById("v-chorusMix").textContent = Math.round(v * 100) + "%"));
     bind("p-gain", "gain", v => (document.getElementById("v-gain").textContent = Math.round(v * 100) + "%"), true);
     bind("p-cutoff", "cutoff", v => (document.getElementById("v-cutoff").textContent = Math.round(v) + " Hz"), true);
     bind("p-resonance", "resonance", v => (document.getElementById("v-resonance").textContent = v.toFixed(2)));
@@ -568,6 +614,9 @@
           lfo_depth: Number(document.getElementById("p-lfoDepth").value),
           drive: Number(document.getElementById("p-drive").value),
           delay_mix: Number(document.getElementById("p-delayMix").value),
+          reverb_mix: Number(document.getElementById("p-reverbMix").value),
+          reverb_decay: Number(document.getElementById("p-reverbDecay").value),
+          chorus_mix: Number(document.getElementById("p-chorusMix").value),
           master_gain: Number(document.getElementById("p-gain").value),
           spectral_mode: Number(document.getElementById("p-spectralMode").value),
           spectral_threshold: Number(document.getElementById("p-spectralThreshold").value),
@@ -595,6 +644,9 @@
       setVal("p-lfoDepth", p.lfo_depth);
       setVal("p-drive", p.drive);
       setVal("p-delayMix", p.delay_mix);
+      setVal("p-reverbMix", p.reverb_mix ?? 0.22);
+      setVal("p-reverbDecay", p.reverb_decay ?? 0.72);
+      setVal("p-chorusMix", p.chorus_mix ?? 0.18);
       setVal("p-gain", p.master_gain);
       setVal("p-spectralMode", p.spectral_mode);
       setVal("p-spectralThreshold", p.spectral_threshold);
@@ -790,6 +842,11 @@
         updateXyPadVisuals(pressure);
         sendNoteExpression(data1);
       } else if (cmd === 0xb0) {
+        // CC 64 -> Sustain Pedal (Damper Hold)
+        if (data1 === 64) {
+          sustainLatched = data2 >= 64;
+          setSustainHold(sustainLatched || shiftHeld);
+        }
         // CC 74 -> Filter Cutoff (exponential 40..14000 Hz)
         if (data1 === 74) {
           const hz = Math.round(40 * Math.pow(14000 / 40, data2 / 127));
@@ -861,7 +918,30 @@
       noteToKeyEl.set(n, el);
     });
 
+    const sustainBtnEl = document.getElementById("btn-sustain");
+    function setSustainHold(down) {
+      sustainDown = Boolean(down);
+      if (sustainBtnEl) {
+        sustainBtnEl.textContent = `Sustain Hold (CC64 / Shift): ${sustainDown ? "On" : "Off"}`;
+        sustainBtnEl.setAttribute("aria-pressed", String(sustainDown));
+        sustainBtnEl.classList.toggle("active-preset", sustainDown);
+      }
+      post({ type: "sustain", down: sustainDown });
+    }
+
+    sustainBtnEl.addEventListener("click", () => {
+      sustainLatched = !sustainLatched;
+      setSustainHold(sustainLatched || shiftHeld);
+    });
+
     window.addEventListener("keydown", async (e) => {
+      if (e.key === "Shift") {
+        if (!shiftHeld) {
+          shiftHeld = true;
+          setSustainHold(true);
+        }
+        return;
+      }
       if (e.repeat) return;
       if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
       const entry = keyEls.get(e.key.toLowerCase());
@@ -871,6 +951,11 @@
       triggerNoteOn(entry.n, 0.8);
     });
     window.addEventListener("keyup", (e) => {
+      if (e.key === "Shift") {
+        shiftHeld = false;
+        setSustainHold(sustainLatched);
+        return;
+      }
       const entry = keyEls.get(e.key.toLowerCase());
       if (!entry) return;
       heldKeys.delete(entry.n);
@@ -899,9 +984,12 @@
       mpeState.pitchBendSemis = 0;
       mpeState.timbre = 0;
       mpeState.pressure = 0;
+      sustainLatched = false;
+      shiftHeld = false;
+      setSustainHold(false);
       noteToKeyEl.forEach(el => el.classList.remove("active"));
       updateXyPadVisuals();
-      post({ type: "reset" });
+      post({ type: "panic" });
     });
 
     // Restore patch from URL hash on initial page load if present
