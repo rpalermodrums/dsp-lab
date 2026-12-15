@@ -38,6 +38,11 @@ impl OnePoleSmoother {
     }
 
     #[inline]
+    pub fn snap_to_target(&mut self) {
+        self.current = self.target;
+    }
+
+    #[inline]
     pub fn set_target(&mut self, target: f32) {
         self.target = target;
     }

@@ -104,11 +104,43 @@ class StereoFxEngine:
         ]
         self._lib.dsplab_fx_process.restype = None
 
+        self._set_bypass_mask_fn = getattr(self._lib, "dsplab_fx_set_bypass_mask", None)
+        if self._set_bypass_mask_fn is not None:
+            self._set_bypass_mask_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            self._set_bypass_mask_fn.restype = None
+
+        self._get_bypass_mask_fn = getattr(self._lib, "dsplab_fx_get_bypass_mask", None)
+        if self._get_bypass_mask_fn is not None:
+            self._get_bypass_mask_fn.argtypes = [ctypes.c_void_p]
+            self._get_bypass_mask_fn.restype = ctypes.c_uint32
+
     def reset(self) -> None:
         self._lib.dsplab_fx_reset(self._handle)
 
     def set_param(self, param_id: int | FxParamId, value: float) -> None:
         self._lib.dsplab_fx_set_param(self._handle, int(param_id), float(value))
+
+    def set_bypass_mask(self, bypass_mask: int) -> None:
+        if self._set_bypass_mask_fn is None:
+            raise RuntimeError(
+                f"Shared library {self.lib_path} does not export dsplab_fx_set_bypass_mask"
+            )
+        self._set_bypass_mask_fn(self._handle, int(bypass_mask) & 0xFFFFFFFF)
+
+    def get_bypass_mask(self) -> int:
+        if self._get_bypass_mask_fn is None:
+            raise RuntimeError(
+                f"Shared library {self.lib_path} does not export dsplab_fx_get_bypass_mask"
+            )
+        return int(self._get_bypass_mask_fn(self._handle))
+
+    @property
+    def bypass_mask(self) -> int:
+        return self.get_bypass_mask()
+
+    @bypass_mask.setter
+    def bypass_mask(self, mask: int) -> None:
+        self.set_bypass_mask(mask)
 
     @property
     def latency_samples(self) -> int:

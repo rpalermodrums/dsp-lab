@@ -28,6 +28,7 @@ class ParamId(IntEnum):
     FILTER_TYPE = 15
     UNISON_VOICES = 16
     UNISON_DETUNE_CENTS = 17
+    PITCH_BEND_RANGE_SEMIS = 18
 
 
 _WAVEFORM_ALIASES: dict[str, float] = {
@@ -66,6 +67,7 @@ PRESET_PARAM_MAP: dict[str, ParamId] = {
     "filter_type": ParamId.FILTER_TYPE,
     "unison_voices": ParamId.UNISON_VOICES,
     "unison_detune_cents": ParamId.UNISON_DETUNE_CENTS,
+    "pitch_bend_range_semis": ParamId.PITCH_BEND_RANGE_SEMIS,
 }
 
 
@@ -138,6 +140,7 @@ class PolySynthEngine:
             ParamId.UNISON_VOICES: 1.0,
             ParamId.UNISON_DETUNE_CENTS: 12.0,
             ParamId.MASTER_GAIN: 0.5,
+            ParamId.PITCH_BEND_RANGE_SEMIS: 48.0,
         }
 
     def _bind_signatures(self) -> None:
@@ -195,6 +198,37 @@ class PolySynthEngine:
             self._seek_flush_fn.argtypes = [ctypes.c_void_p]
             self._seek_flush_fn.restype = None
 
+        self._get_param_fn = getattr(self._lib, "dsplab_synth_get_param", None)
+        if self._get_param_fn is not None:
+            self._get_param_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            self._get_param_fn.restype = ctypes.c_float
+
+        self._note_on_ch_fn = getattr(self._lib, "dsplab_synth_note_on_ch", None)
+        if self._note_on_ch_fn is not None:
+            self._note_on_ch_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint8,
+                ctypes.c_int32,
+                ctypes.c_float,
+            ]
+            self._note_on_ch_fn.restype = None
+
+        self._note_off_ch_fn = getattr(self._lib, "dsplab_synth_note_off_ch", None)
+        if self._note_off_ch_fn is not None:
+            self._note_off_ch_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_int32]
+            self._note_off_ch_fn.restype = None
+
+        self._set_ch_expression_fn = getattr(self._lib, "dsplab_synth_set_ch_expression", None)
+        if self._set_ch_expression_fn is not None:
+            self._set_ch_expression_fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint8,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+            ]
+            self._set_ch_expression_fn.restype = None
+
     def reset(self) -> None:
         self._lib.dsplab_synth_reset(self._handle)
 
@@ -236,11 +270,46 @@ class PolySynthEngine:
                 float(pressure),
             )
 
-    def set_param(self, param: ParamId, value: float) -> None:
+    def set_param(self, param: ParamId | int, value: float) -> None:
         param_id = ParamId(param)
         fval = float(value)
         self._param_cache[param_id] = fval
         self._lib.dsplab_synth_set_param(self._handle, int(param_id), fval)
+
+    def get_param(self, param: ParamId | int) -> float:
+        param_id = ParamId(param)
+        if self._get_param_fn is None:
+            raise RuntimeError(f"Shared library {self.lib_path} does not export dsplab_synth_get_param")
+        return float(self._get_param_fn(self._handle, int(param_id)))
+
+    def note_on_ch(self, channel: int, midi_note: int, velocity: float = 0.8) -> None:
+        if self._note_on_ch_fn is None:
+            raise RuntimeError(f"Shared library {self.lib_path} does not export dsplab_synth_note_on_ch")
+        self._note_on_ch_fn(self._handle, int(channel) & 0xFF, int(midi_note), float(velocity))
+
+    def note_off_ch(self, channel: int, midi_note: int) -> None:
+        if self._note_off_ch_fn is None:
+            raise RuntimeError(f"Shared library {self.lib_path} does not export dsplab_synth_note_off_ch")
+        self._note_off_ch_fn(self._handle, int(channel) & 0xFF, int(midi_note))
+
+    def set_ch_expression(
+        self,
+        channel: int,
+        pitch_bend_norm: float = 0.0,
+        timbre: float = 0.0,
+        pressure: float = 0.0,
+    ) -> None:
+        if self._set_ch_expression_fn is None:
+            raise RuntimeError(
+                f"Shared library {self.lib_path} does not export dsplab_synth_set_ch_expression"
+            )
+        self._set_ch_expression_fn(
+            self._handle,
+            int(channel) & 0xFF,
+            float(pitch_bend_norm),
+            float(timbre),
+            float(pressure),
+        )
 
     @property
     def cutoff_hz(self) -> float:

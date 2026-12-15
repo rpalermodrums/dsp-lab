@@ -73,12 +73,29 @@ public:
     }
   }
 
+  enum BypassBit : uint32_t {
+    kBypassChorus = 1u << 0,
+    kBypassPhaser = 1u << 1,
+    kBypassCompLimiter = 1u << 2,
+    kBypassFdnReverb = 1u << 3
+  };
+
+  void setBypassMask(uint32_t mask) noexcept DSPLAB_NONBLOCKING {
+    bypassMask_ = mask;
+  }
+
+  [[nodiscard]] uint32_t getBypassMask() const noexcept DSPLAB_NONBLOCKING {
+    return bypassMask_;
+  }
+
   [[nodiscard]] size_t latencySamples() const noexcept DSPLAB_NONBLOCKING {
-    return dynamics_.latencySamples();
+    return ((bypassMask_ & kBypassCompLimiter) != 0u) ? 0u : dynamics_.latencySamples();
   }
 
   [[nodiscard]] size_t tailSamples() const noexcept DSPLAB_NONBLOCKING {
-    return dynamics_.tailSamples() + reverb_.tailSamples();
+    const size_t dynTail = ((bypassMask_ & kBypassCompLimiter) != 0u) ? 0u : dynamics_.tailSamples();
+    const size_t revTail = ((bypassMask_ & kBypassFdnReverb) != 0u) ? 0u : reverb_.tailSamples();
+    return dynTail + revTail;
   }
 
   [[nodiscard]] StereoChorus& chorus() noexcept { return chorus_; }
@@ -88,25 +105,38 @@ public:
 
   void process(const float* inL, const float* inR, float* outL, float* outR,
                size_t numFrames) noexcept DSPLAB_NONBLOCKING {
+    const bool bypassChorus = (bypassMask_ & kBypassChorus) != 0u;
+    const bool bypassPhaser = (bypassMask_ & kBypassPhaser) != 0u;
+    const bool bypassDyn = (bypassMask_ & kBypassCompLimiter) != 0u;
+    const bool bypassRev = (bypassMask_ & kBypassFdnReverb) != 0u;
+
     for (size_t i = 0; i < numFrames; ++i) {
       float sL = inL[i];
       float sR = inR[i];
 
-      float chL = 0.0f;
-      float chR = 0.0f;
-      chorus_.processSample(sL, sR, chL, chR);
+      float chL = sL;
+      float chR = sR;
+      if (!bypassChorus) {
+        chorus_.processSample(sL, sR, chL, chR);
+      }
 
-      float phL = 0.0f;
-      float phR = 0.0f;
-      phaser_.processSample(chL, chR, phL, phR);
+      float phL = chL;
+      float phR = chR;
+      if (!bypassPhaser) {
+        phaser_.processSample(chL, chR, phL, phR);
+      }
 
-      float dynL = 0.0f;
-      float dynR = 0.0f;
-      dynamics_.processSample(phL, phR, dynL, dynR, phL, phR);
+      float dynL = phL;
+      float dynR = phR;
+      if (!bypassDyn) {
+        dynamics_.processSample(phL, phR, dynL, dynR, phL, phR);
+      }
 
-      float revL = 0.0f;
-      float revR = 0.0f;
-      reverb_.processSample(dynL, dynR, revL, revR);
+      float revL = dynL;
+      float revR = dynR;
+      if (!bypassRev) {
+        reverb_.processSample(dynL, dynR, revL, revR);
+      }
 
       outL[i] = revL;
       outR[i] = revR;
@@ -115,6 +145,7 @@ public:
 
 private:
   double sampleRate_ = 48000.0;
+  uint32_t bypassMask_ = 0;
   StereoChorus chorus_;
   StereoPhaser phaser_;
   LookaheadCompressorLimiter dynamics_;

@@ -42,8 +42,19 @@ struct SynthParams {
   float delayMix = 0.25f;
   float masterGain = 0.35f;
   FilterType filterType = FilterType::SvfLowpass;
-  int unisonVoices = 1;            // 1 .. 7 (default 1 preserves mono-osc parity)
-  float unisonDetuneCents = 12.0f; // 0.0 .. 50.0 cents
+  int unisonVoices = 1;               // 1 .. 7 (default 1 preserves mono-osc parity)
+  float unisonDetuneCents = 12.0f;    // 0.0 .. 50.0 cents
+  float pitchBendRangeSemis = 48.0f;  // 1.0 .. 48.0 semitones (MPE default 48)
+};
+
+struct ScheduledEvent {
+  size_t frameOffset = 0;
+  uint8_t kind = 0;    // 0=NoteOnCh, 1=NoteOffCh, 2=ChExpr, 3=ParamSet, 4=Sustain, 5=SeekFlush
+  uint8_t channel = 0;
+  int32_t intArg = 0;  // midi_note or param_id or sustain_down
+  float f0 = 0.0f;     // velocity or param_value or pitch_bend_norm
+  float f1 = 0.0f;     // timbre
+  float f2 = 0.0f;     // pressure
 };
 
 /// 8-voice polyphonic subtractive synth:
@@ -70,6 +81,7 @@ public:
       v.env.prepare(sampleRate_);
       v.active = false;
       v.sustained = false;
+      v.channel = 0;
       v.midiNote = -1;
       v.baseFreqHz = 440.0;
       v.pitchBendSemis = 0.0f;
@@ -101,17 +113,10 @@ public:
     reset();
   }
 
-  void reset() noexcept {
+  void reset() noexcept DSPLAB_NONBLOCKING {
     clearVoicesAndFx();
     lfo_.reset();
-    cutoffSmoother_.reset(params_.cutoffHz);
-    qSmoother_.reset(params_.resonanceQ);
-    envAmtSmoother_.reset(params_.filterEnvAmount);
-    lfoDepthSmoother_.reset(params_.lfoDepth);
-    driveSmoother_.reset(params_.drive);
-    gainSmoother_.reset(params_.masterGain);
-    delayTimeSmoother_.reset(params_.delayTimeSec);
-    delayMixSmoother_.reset(params_.delayMix);
+    snapSmoothersToTargets();
     noteCounter_ = 0;
     sustainPedal_ = false;
     lastMasterOutL_ = 0.0f;
@@ -171,10 +176,11 @@ public:
 
   [[nodiscard]] bool sustainPedal() const noexcept DSPLAB_NONBLOCKING { return sustainPedal_; }
 
-  void setParams(const SynthParams& p) noexcept {
+  void setParams(const SynthParams& p) noexcept DSPLAB_NONBLOCKING {
     params_ = p;
     params_.unisonVoices = std::clamp(p.unisonVoices, 1, UnisonOscillator::kMaxUnisonVoices);
     params_.unisonDetuneCents = std::clamp(p.unisonDetuneCents, 0.0f, 50.0f);
+    params_.pitchBendRangeSemis = std::clamp(p.pitchBendRangeSemis, 1.0f, 48.0f);
     cutoffSmoother_.setTarget(std::clamp(p.cutoffHz, 20.0f, static_cast<float>(sampleRate_ * 0.45)));
     qSmoother_.setTarget(std::clamp(p.resonanceQ, 0.5f, 12.0f));
     envAmtSmoother_.setTarget(std::clamp(p.filterEnvAmount, -1.0f, 1.0f));
@@ -191,14 +197,101 @@ public:
     }
   }
 
-  [[nodiscard]] const SynthParams& params() const noexcept { return params_; }
-  [[nodiscard]] int voiceMidiNote(size_t index) const noexcept {
+  [[nodiscard]] float getParamById(uint32_t id) const noexcept DSPLAB_NONBLOCKING {
+    switch (id) {
+      case 0:  return static_cast<float>(static_cast<uint8_t>(params_.waveform));
+      case 1:  return params_.cutoffHz;
+      case 2:  return params_.resonanceQ;
+      case 3:  return params_.attackSec;
+      case 4:  return params_.decaySec;
+      case 5:  return params_.sustainLevel;
+      case 6:  return params_.releaseSec;
+      case 7:  return params_.delayTimeSec;
+      case 8:  return params_.delayFeedback;
+      case 9:  return params_.delayMix;
+      case 10: return params_.masterGain;
+      case 11: return params_.filterEnvAmount;
+      case 12: return params_.lfoRateHz;
+      case 13: return params_.lfoDepth;
+      case 14: return params_.drive;
+      case 15: return static_cast<float>(static_cast<uint8_t>(params_.filterType));
+      case 16: return static_cast<float>(params_.unisonVoices);
+      case 17: return params_.unisonDetuneCents;
+      case 18: return params_.pitchBendRangeSemis;
+      default: return 0.0f;
+    }
+  }
+
+  void setParamById(uint32_t id, float val) noexcept DSPLAB_NONBLOCKING {
+    if (!std::isfinite(val)) return;
+    SynthParams p = params_;
+    switch (id) {
+      case 0: {
+        const int wf = std::clamp(static_cast<int>(std::lround(val)), 0, 2);
+        p.waveform = static_cast<Waveform>(static_cast<uint8_t>(wf));
+        break;
+      }
+      case 1:  p.cutoffHz = val; break;
+      case 2:  p.resonanceQ = val; break;
+      case 3:  p.attackSec = val; break;
+      case 4:  p.decaySec = val; break;
+      case 5:  p.sustainLevel = val; break;
+      case 6:  p.releaseSec = val; break;
+      case 7:  p.delayTimeSec = val; break;
+      case 8:  p.delayFeedback = val; break;
+      case 9:  p.delayMix = val; break;
+      case 10: p.masterGain = val; break;
+      case 11: p.filterEnvAmount = val; break;
+      case 12: p.lfoRateHz = val; break;
+      case 13: p.lfoDepth = val; break;
+      case 14: p.drive = val; break;
+      case 15:
+        p.filterType = (val >= 0.5f) ? FilterType::Ladder24dB : FilterType::SvfLowpass;
+        break;
+      case 16:
+        p.unisonVoices = std::clamp(static_cast<int>(std::lround(val)), 1, UnisonOscillator::kMaxUnisonVoices);
+        break;
+      case 17:
+        p.unisonDetuneCents = std::clamp(val, 0.0f, 50.0f);
+        break;
+      case 18:
+        p.pitchBendRangeSemis = std::clamp(val, 1.0f, 48.0f);
+        break;
+      default:
+        return;
+    }
+    setParams(p);
+  }
+
+  void exportSnapshot(float outValues[20]) const noexcept DSPLAB_NONBLOCKING {
+    if (!outValues) return;
+    for (uint32_t i = 0; i < 19; ++i) {
+      outValues[i] = getParamById(i);
+    }
+    outValues[19] = 0.0f;
+  }
+
+  void importSnapshot(const float values[20]) noexcept DSPLAB_NONBLOCKING {
+    if (!values) return;
+    for (uint32_t i = 0; i < 19; ++i) {
+      setParamById(i, values[i]);
+    }
+    if (!anyVoiceActive()) {
+      snapSmoothersToTargets();
+    }
+  }
+
+  [[nodiscard]] const SynthParams& params() const noexcept DSPLAB_NONBLOCKING { return params_; }
+  [[nodiscard]] int voiceMidiNote(size_t index) const noexcept DSPLAB_NONBLOCKING {
     return index < kMaxVoices ? voices_[index].midiNote : -1;
   }
-  [[nodiscard]] bool voiceIsReleasing(size_t index) const noexcept {
+  [[nodiscard]] uint8_t voiceChannel(size_t index) const noexcept DSPLAB_NONBLOCKING {
+    return index < kMaxVoices ? voices_[index].channel : 0;
+  }
+  [[nodiscard]] bool voiceIsReleasing(size_t index) const noexcept DSPLAB_NONBLOCKING {
     return index < kMaxVoices ? voices_[index].env.isReleasing() : false;
   }
-  [[nodiscard]] bool voiceIsSustained(size_t index) const noexcept {
+  [[nodiscard]] bool voiceIsSustained(size_t index) const noexcept DSPLAB_NONBLOCKING {
     return index < kMaxVoices ? voices_[index].sustained : false;
   }
 
@@ -207,11 +300,19 @@ public:
       noteOff(midiNote);
       return;
     }
+    noteOnChannel(0, midiNote, velocity);
+  }
+
+  void noteOnChannel(uint8_t ch, int midiNote, float velocity) noexcept DSPLAB_NONBLOCKING {
+    if (velocity <= 0.0f) {
+      noteOffChannel(ch, midiNote);
+      return;
+    }
     Voice* chosen = nullptr;
 
-    // 0. If the exact same MIDI note is already active or pedal-sustained, retrigger its slot cleanly
+    // 0. If the exact same (channel, MIDI note) is already active or pedal-sustained, retrigger its slot cleanly
     for (auto& v : voices_) {
-      if ((v.active || v.sustained) && v.midiNote == midiNote) {
+      if ((v.active || v.sustained) && v.channel == ch && v.midiNote == midiNote) {
         chosen = &v;
         break;
       }
@@ -278,6 +379,7 @@ public:
     chosen->lastOutR = 0.0f;
 
     const double freq = 440.0 * std::pow(2.0, (static_cast<double>(midiNote) - 69.0) / 12.0);
+    chosen->channel = ch;
     chosen->midiNote = midiNote;
     chosen->baseFreqHz = freq;
     chosen->pitchBendSemis = 0.0f;
@@ -313,6 +415,40 @@ public:
     }
   }
 
+  void noteOffChannel(uint8_t ch, int midiNote) noexcept DSPLAB_NONBLOCKING {
+    for (auto& v : voices_) {
+      if (v.active && v.channel == ch && v.midiNote == midiNote) {
+        v.active = false;
+        if (sustainPedal_) {
+          v.sustained = true;
+        } else {
+          v.sustained = false;
+          v.env.noteOff();
+        }
+      }
+    }
+  }
+
+  /// Per-channel MPE expression:
+  /// - pitchBendNorm: normalized bend in [-1.0, +1.0] scaled by params_.pitchBendRangeSemis
+  /// - timbre: -1.0 .. +1.0 (±2 octaves filter cutoff offset)
+  /// - pressure: 0.0 .. 1.0 (gain and filter resonance boost)
+  void setChannelExpression(uint8_t ch, float pitchBendNorm, float timbre, float pressure) noexcept DSPLAB_NONBLOCKING {
+    const float safeBendNorm = std::isnan(pitchBendNorm) ? 0.0f : pitchBendNorm;
+    const float safeTimbre = std::isnan(timbre) ? 0.0f : timbre;
+    const float safePressure = std::isnan(pressure) ? 0.0f : pressure;
+    const float bendSemis = std::clamp(safeBendNorm, -1.0f, 1.0f) * params_.pitchBendRangeSemis;
+    const float clampedTimbre = std::clamp(safeTimbre, -1.0f, 1.0f);
+    const float clampedPressure = std::clamp(safePressure, 0.0f, 1.0f);
+    for (auto& v : voices_) {
+      if ((v.active || v.sustained || v.env.isActive()) && v.channel == ch) {
+        v.pitchBendSemis = bendSemis;
+        v.timbre = clampedTimbre;
+        v.pressure = clampedPressure;
+      }
+    }
+  }
+
   /// Per-note MPE expression:
   /// - pitchBendSemis: pitch offset in semitones (default 0.0)
   /// - timbre: -1.0 .. +1.0 (±2 octaves filter cutoff offset, default 0.0)
@@ -327,6 +463,50 @@ public:
         v.timbre = clampedTimbre;
         v.pressure = clampedPressure;
       }
+    }
+  }
+
+  /// Sample-accurate sub-block event dispatcher & stereo renderer (Pocket Gate E4 / E5).
+  void renderEvents(const ScheduledEvent* events, size_t numEvents,
+                    float* outL, float* outR, size_t totalFrames) noexcept DSPLAB_NONBLOCKING {
+    size_t curFrame = 0;
+    if (events != nullptr) {
+      for (size_t idx = 0; idx < numEvents; ++idx) {
+        const ScheduledEvent& evt = events[idx];
+        size_t targetFrame = std::min(evt.frameOffset, totalFrames);
+        if (targetFrame < curFrame) {
+          targetFrame = curFrame;
+        }
+        if (targetFrame > curFrame && outL != nullptr && outR != nullptr) {
+          process(outL + curFrame, outR + curFrame, targetFrame - curFrame);
+          curFrame = targetFrame;
+        }
+        switch (evt.kind) {
+          case 0: // NoteOnCh
+            noteOnChannel(evt.channel, static_cast<int>(evt.intArg), evt.f0);
+            break;
+          case 1: // NoteOffCh
+            noteOffChannel(evt.channel, static_cast<int>(evt.intArg));
+            break;
+          case 2: // ChExpr
+            setChannelExpression(evt.channel, evt.f0, evt.f1, evt.f2);
+            break;
+          case 3: // ParamSet
+            setParamById(static_cast<uint32_t>(evt.intArg), evt.f0);
+            break;
+          case 4: // Sustain
+            setSustainPedal(evt.intArg != 0);
+            break;
+          case 5: // SeekFlush
+            seekFlush();
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    if (curFrame < totalFrames && outL != nullptr && outR != nullptr) {
+      process(outL + curFrame, outR + curFrame, totalFrames - curFrame);
     }
   }
 
@@ -447,9 +627,30 @@ private:
     float killStartR = 0.0f;
     size_t killFramesLeft = 0;
     uint64_t age = 0;
+    uint8_t channel = 0;
     bool active = false;
     bool sustained = false;
   };
+
+  [[nodiscard]] bool anyVoiceActive() const noexcept DSPLAB_NONBLOCKING {
+    for (const auto& v : voices_) {
+      if (v.active || v.sustained || v.env.isActive() || v.killFramesLeft > 0) {
+        return true;
+      }
+    }
+    return seekFadeFramesLeft_ > 0;
+  }
+
+  void snapSmoothersToTargets() noexcept DSPLAB_NONBLOCKING {
+    cutoffSmoother_.reset(std::clamp(params_.cutoffHz, 20.0f, static_cast<float>(sampleRate_ * 0.45)));
+    qSmoother_.reset(std::clamp(params_.resonanceQ, 0.5f, 12.0f));
+    envAmtSmoother_.reset(std::clamp(params_.filterEnvAmount, -1.0f, 1.0f));
+    lfoDepthSmoother_.reset(std::clamp(params_.lfoDepth, 0.0f, 1.0f));
+    driveSmoother_.reset(std::clamp(params_.drive, 1.0f, 8.0f));
+    gainSmoother_.reset(std::clamp(params_.masterGain, 0.0f, 1.5f));
+    delayTimeSmoother_.reset(std::clamp(params_.delayTimeSec, 0.01f, 1.5f));
+    delayMixSmoother_.reset(std::clamp(params_.delayMix, 0.0f, 1.0f));
+  }
 
   void clearVoicesAndFx() noexcept DSPLAB_NONBLOCKING {
     for (auto& v : voices_) {
@@ -461,6 +662,7 @@ private:
       v.env.reset();
       v.active = false;
       v.sustained = false;
+      v.channel = 0;
       v.midiNote = -1;
       v.baseFreqHz = 440.0;
       v.pitchBendSemis = 0.0f;

@@ -1,6 +1,6 @@
 # dsp-lab Roadmap
 
-This roadmap organizes open-source DSP architecture patterns researched across C++20 synthesizers, Rust audio crates, Python audio/ML tooling, and WebAudio/WASM ecosystems into five completed waves (Waves 1–5) and two proposed next phases (Waves 6–7) spanning core instrument/FX completeness ("inside the box") and deterministic integration with the 4-layer Pocket ecosystem ("outside the box").
+This roadmap organizes open-source DSP architecture patterns researched across C++20 synthesizers, Rust audio crates, Python audio/ML tooling, and WebAudio/WASM ecosystems into six completed waves (Waves 1–6) and one proposed next phase (Wave 7) spanning core instrument/FX completeness ("inside the box") and deterministic integration with the 4-layer Pocket ecosystem ("outside the box").
 
 All waves preserve `dsp-lab`'s core invariants:
 - **Zero-dependency DSP cores** (`cpp/core/` and `rust/dsp-core/` baseline remain free of OS, UI, and file I/O dependencies, with optional features or separate targets for extensions).
@@ -72,28 +72,28 @@ Replaces external CLI binary variance with sealed, zero-dependency offline trans
 
 ---
 
-## Proposed Next Phases (Waves 6–7)
+## Wave 6 — Completed ("Glass-Box" Reference Synth & DAW Qualification Fixture: `dsplab_reference/v1` + Pocket Gates `E3`–`E7`)
 
-With Waves 1–5 complete across real-time synthesis, 2-in/2-out stereo FX, sample zones, cross-platform RT hosts, and sealed offline resampling/warping/AURAL measurement kernels, Waves 6–7 extend **"Outside the Box" 4-Layer Pocket Ecosystem Integration** without compromising the zero-dependency, allocation-free C++20 and Rust cores:
+Turns `dsp-lab`'s analytically known synthesis, sampling, MPE, and stereo FX engines into both a DAW-free high-craft reference renderer for Pocket musical proposals and an open-source "glass-box" qualification fixture replacing opaque commercial plugins across gates `E3`–`E7` (unblocking automated downstream project/promotion verification `E8`).
 
-- **4-Layer Pocket Ecosystem Integration (Waves 5–7):** Bridges `dsp-lab`'s deterministic native and WASM kernels across all four layers of the Pocket architecture—**Layer 1 (AURAL)** objective signal measurement (delivered in Wave 5), **Layer 2 (Pocket Providers & `dsp_adapters`)** sealed offline DSP (delivered in Wave 5) and `E1`–`E9` qualification gates, **Layer 3 (Clasp)** schema-versioned session/capability contracts, and **Layer 4 (Micro-Apps & RT Sandbox)** loopback browser audition workbenches and real-time practice accompaniment. (Optional standalone `nih-plug` plugin wrapper crate `rust/dsp-plugin/` may also be added alongside Wave 6 DAW qualification fixtures.)
+| Status | Item | Scope & Target | Inspiring OSS Projects | Delivered |
+| :---: | --- | --- | --- | --- |
+| Done | **Deterministic Multi-Timbral Reference Renderer (`dsplab_reference/v1`)** | `cpp/core/`, `rust/dsp-core/`, `rust/dsp-ffi/`, `adapters/python/` (`reference_renderer.py`), `presets/` | **DawDreamer**, **`sfizz`** (offline render bus), **Surge XT** headless CLI | Delivered opt-in multi-bus offline reference renderer (`midi_reference_render_wav`, `midi_reference_compare_wavs`, and zero-drift `fractions.Fraction` step-tempo `qn_to_frame`) across C++20 and Rust (`dsplab_synth_render_events`), combining 16-channel MPE `PolySynth` (`note_on_ch`, `note_off_ch`, `set_ch_expression`, `CC64` sustain, `SeekFlush`, sample-accurate `ParamSet` automation) with an optional `SampleZonePlayer` pad-kit bus (`[start_frame, end_frame)`, choke groups, `0.0` velocity sensitivity, zero implicit fades), `voicing_epiano.json` & `mpe_continuum_lead.json` reference presets, `capabilities_list()` `wave6_ready` probing, overwrite-refusing (`FileExistsError`) SHA-256-sealed WAV receipts (`dsplab.midi-reference-render/v1`, AURAL `measurement` sidecar, `human_listening: "not_performed"`), and frame-locked voicing comparison manifests (`dsplab.midi-reference-compare/v1`) for `pocket practice-review`. |
+| Done | **Open-Source "Glass-Box" Qualification Fixture for Pocket Gates `E3`–`E7`** | `cpp/core/`, `rust/dsp-core/`, `rust/dsp-ffi/`, `adapters/python/tests/test_glassbox_gates.py` | **`pluginval`**, **`clap-validator`**, **Surge XT**, **ChowDSP** | Delivered 11 cross-language Wave 6 C-ABI qualification symbols (`rt_no_alloc` & `-Wfunction-effects` verified) and automated dual-backend qualification suite `test_glassbox_gates.py`: **`E3`** closed-form `[0, 1] <-> physical` transfer functions (`dsplab_param_norm_to_phys` / `dsplab_param_phys_to_norm`) and exact readback (`dsplab_synth_get_param`) across all 19 parameters `0..18` plus AURAL `spectral_centroid_hz` acoustic verification; **`E4`** sample-accurate sub-block automation curve rendering (`dsplab_synth_render_events`) with zero block-quantization jitter; **`E5`** MPE member-channel isolation (simultaneous identical MIDI note `60` on ch 2 `+12 st` & ch 3 `-12 st`), `CC64` sustain hold, and click-free loop-boundary `SeekFlush`; **`E6`** lossless 20-float `DspLabPresetSnapshot` (`dsplab_synth_export_snapshot` / `dsplab_synth_import_snapshot`) & relocatable `dsplab.preset/v1` JSON round-trip (including C++ -> Rust portability); and **`E7`** dynamic 2-in/2-out FX topology (`dsplab_fx_set_bypass_mask` / `dsplab_fx_get_bypass_mask`) with exact `72 -> 0` PDC `latency_samples` impulse alignment and `< -60 dBFS` 8x8 FDN reverb tail decay bounds. (Standalone `rust/dsp-plugin/` `nih-plug` wrapper remains optional future work.) |
+
+---
+
+## Proposed Next Phase (Wave 7)
+
+With Waves 1–6 complete across real-time synthesis, 2-in/2-out stereo FX, sample zones, cross-platform RT hosts, sealed offline resampling/warping/AURAL measurement kernels, `dsplab_reference/v1` multi-timbral reference rendering, and Pocket Gates `E3`–`E7`, Wave 7 extends **"Outside the Box" 4-Layer Pocket Ecosystem Integration** to Layer 3/4 browser micro-apps and real-time musical transport without compromising the zero-dependency, allocation-free C++20 and Rust cores:
+
+- **4-Layer Pocket Ecosystem Integration (Waves 5–7):** Bridges `dsp-lab`'s deterministic native and WASM kernels across all four layers of the Pocket architecture—**Layer 1 (AURAL)** objective signal measurement (delivered in Wave 5), **Layer 2 (Pocket Providers & `dsp_adapters`)** sealed offline DSP (delivered in Wave 5) and `dsplab_reference/v1` + `E3`–`E7` qualification gates (delivered in Wave 6), **Layer 3 (Clasp)** schema-versioned session/capability contracts, and **Layer 4 (Micro-Apps & RT Sandbox)** loopback browser audition workbenches and real-time practice accompaniment.
 
 All ecosystem-facing phases enforce Pocket's cross-boundary invariants alongside `dsp-lab`'s real-time and parity guarantees:
 - **Byte-Hashed Media Identity & Immutability:** Every recording and render is identified strictly by its content bytes (`sha256`), never by filename or song title; offline kernels write exclusively to new paths and refuse any pre-existing `output_path`.
 - **Separated Coordinate Clocks:** Source sample coordinates (half-open `[start_frame, end_frame)` at `sample_rate_hz`) and musical arrangement coordinates (rational `arrangement_qn`, pulse, bar one, phrase start, and piecewise/step tempo maps) remain distinct types—never conflated through floating-point time drift.
 - **Four Disjoint Evidence Kinds:** Objective acoustic `measurement` (AURAL), algorithmic `hypothesis` (model/heuristic interpretations), explicit `authored` control intent (`dsplab.preset/v1`, MIDI/MPE plans, warp markers, micro-fades), and attributed `listener` verdicts (`actor_kind: "human"`) are stored as separate records; conflicting hypotheses are preserved and never silently converted into edits or verdicts.
 - **Zero Implicit Signal Mutation:** No hidden fades, gain normalization, sample-rate conversion, or crop expansion; every micro-fade, pre-roll, lookahead latency, or resampling kernel parameter is explicitly declared in input contracts and recorded in output receipts.
-
----
-
-### Wave 6 — "Glass-Box" Reference Synth & DAW Qualification Fixture (Pocket `midi_reference_render` + Gates `E3`–`E7`)
-
-Turns `dsp-lab`'s analytically known synthesis, sampling, MPE, and stereo FX engines into both a DAW-free high-craft reference renderer for Pocket musical proposals and an open-source "glass-box" hardware/DAW qualification fixture replacing opaque commercial plugins across gates `E3`–`E7` (unblocking automated downstream project/promotion verification `E8`).
-
-| Status | Item | Scope & Target | Inspiring OSS Projects | Planned Deliverable & Contract |
-| :---: | --- | --- | --- | --- |
-| Planned | **Deterministic Multi-Timbral Reference Renderer (`dsplab_reference/v1`)** | `cpp/core/`, `rust/dsp-core/`, `adapters/python/` (`dsplab-python`), `presets/` | **DawDreamer**, **`sfizz`** (offline render bus), **Surge XT** headless CLI | Opt-in high-craft multi-bus offline renderer backing Pocket's `midi_reference_render`, `harmony_voicing_propose` (low-masking polyphonic audition patches), `midi_expression_plan` (15-member-channel MPE pitch-bend, `CC74` timbre, and channel-pressure allocation), and `playable_export` (16-pad sample-zone kits with choke groups and fixed-0% velocity gain)—mapping rational `arrangement_qn` events through explicit tempo maps to exact `source_frame` offsets and writing sealed, frame-aligned WAV renders (`output_sha256`, separated `body_frames` and `tail_frames`, zero hidden normalization/fades) ready for immediate `pocket practice-review` A/B listening without opening a DAW. |
-| Planned | **Open-Source "Glass-Box" Qualification Fixture for Pocket Gates `E3`–`E7`** | `cpp/plugin/` (JUCE 8 AU/VST3/CLAP), `rust/dsp-plugin/` (`nih-plug` VST3/CLAP), `presets/` | **`pluginval`**, **`clap-validator`**, **Surge XT**, **ChowDSP** | Replace license-gated, black-box commercial synths (such as Serum) in DAW qualification suites with `DspLab Synth` and `DspLab FX` as deterministic "glass-box" fixtures with 100% documented mathematical laws: **`E3`** closed-form normalized-to-physical parameter transfer functions (`0..1` → exact Hz / Q / dB / seconds verifiable via AURAL `measurement`); **`E4`** sample-accurate host automation curve rendering without hidden smoothing jitter; **`E5`** MPE member-channel sustain (`CC64`), pitch-bend, transport seek, and loop-wrap `seek_flush()` invariants; **`E6`** lossless round-trip equivalence between DAW binary state chunks and relocatable machine-independent `dsplab.preset/v1` JSON + byte-hashed sample references; and **`E7`** verified 2-in/2-out stereo FX routing, PDC `latency_samples` alignment, and FDN tail decay bounds. |
 
 ---
 
@@ -137,7 +137,8 @@ Factory presets live in [`presets/`](presets/) and share a single flat, numeric 
     "spectral_threshold": 0.05,
     "spectral_mix": 0.0,
     "unison_voices": 1,
-    "unison_detune_cents": 12.0
+    "unison_detune_cents": 12.0,
+    "pitch_bend_range_semis": 48.0
   }
 }
 ```
@@ -145,4 +146,4 @@ Factory presets live in [`presets/`](presets/) and share a single flat, numeric 
 - `waveform`: `0` = Sine, `1` = Saw, `2` = Square
 - `filter_type`: `0` = TPT SVF 12dB, `1` = ZDF Ladder 24dB
 - `spectral_mode`: `0` = Off (zero latency), `1` = Spectral Gate, `2` = Spectral Freeze, `3` = Robotize
-- `unison_voices`: `1..7` (default `1`), `unison_detune_cents`: `0.0..50.0` (default `12.0`)
+- `unison_voices`: `1..7` (default `1`), `unison_detune_cents`: `0.0..50.0` (default `12.0`), `pitch_bend_range_semis`: `1.0..48.0` (default `48.0`)

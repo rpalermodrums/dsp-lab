@@ -1,0 +1,25 @@
+{
+  "schema": "dsplab.preset/v1",
+  "name": "Voicing EPiano",
+  "params": {
+    "waveform": 1,
+    "filter_type": 0,
+    "cutoff_hz": 1450.0,
+    "resonance_q": 0.85,
+    "filter_env_amount": 0.32,
+    "lfo_rate_hz": 2.4,
+    "lfo_depth": 0.03,
+    "drive": 1.15,
+    "attack_sec": 0.006,
+    "decay_sec": 0.55,
+    "sustain_level": 0.48,
+    "release_sec": 0.32,
+    "delay_time_sec": 0.25,
+    "delay_feedback": 0.18,
+    "delay_mix": 0.08,
+    "master_gain": 0.38,
+    "unison_voices": 1,
+    "unison_detune_cents": 0.0,
+    "pitch_bend_range_semis": 48.0
+  }
+}

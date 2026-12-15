@@ -1,10 +1,42 @@
+use std::mem::{align_of, size_of};
 use std::slice;
 
 use dsp_core::{
-    aural_measure_stereo, pvoc_output_frames, pvoc_time_stretch_stereo, sinc_output_frames,
-    sinc_resample_stereo, stem_eq_mid_side, DspEffectProcessor, FilterType, PolySynth,
-    SampleZoneEngine, Waveform,
+    aural_measure_stereo, param_norm_to_phys, param_phys_to_norm, pvoc_output_frames,
+    pvoc_time_stretch_stereo, sinc_output_frames, sinc_resample_stereo, stem_eq_mid_side,
+    DspEffectProcessor, PolySynth, SampleZoneEngine, ScheduledEvent,
 };
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DspLabScheduledEvent {
+    pub frame_offset: usize,
+    pub kind: u8,
+    pub channel: u8,
+    pub int_arg: i32,
+    pub f0: f32,
+    pub f1: f32,
+    pub f2: f32,
+}
+
+const _: () = assert!(
+    size_of::<DspLabScheduledEvent>() == size_of::<ScheduledEvent>()
+        && align_of::<DspLabScheduledEvent>() == align_of::<ScheduledEvent>()
+);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DspLabPresetSnapshot {
+    pub values: [f32; 20],
+}
+
+impl Default for DspLabPresetSnapshot {
+    fn default() -> Self {
+        Self {
+            values: [0.0_f32; 20],
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -114,32 +146,130 @@ pub unsafe extern "C" fn dsplab_synth_set_note_expression(
 }
 
 #[no_mangle]
+pub extern "C" fn dsplab_param_norm_to_phys(param_id: u32, norm: f32) -> f32 {
+    param_norm_to_phys(param_id, norm)
+}
+
+#[no_mangle]
+pub extern "C" fn dsplab_param_phys_to_norm(param_id: u32, phys: f32) -> f32 {
+    param_phys_to_norm(param_id, phys)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_get_param(
+    synth: *const DspLabSynth,
+    param_id: u32,
+) -> f32 {
+    if let Some(s) = synth.as_ref() {
+        s.inner.get_param_by_id(param_id)
+    } else {
+        0.0
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dsplab_synth_set_param(synth: *mut DspLabSynth, param: u32, value: f32) {
     if let Some(s) = synth.as_mut() {
-        let mut p = s.inner.params();
-        match param {
-            0 => p.waveform = Waveform::from(value as u8),
-            1 => p.cutoff_hz = value,
-            2 => p.resonance_q = value,
-            3 => p.attack_sec = value,
-            4 => p.decay_sec = value,
-            5 => p.sustain_level = value,
-            6 => p.release_sec = value,
-            7 => p.delay_time_sec = value,
-            8 => p.delay_feedback = value,
-            9 => p.delay_mix = value,
-            10 => p.master_gain = value,
-            11 => p.filter_env_amount = value,
-            12 => p.lfo_rate_hz = value,
-            13 => p.lfo_depth = value,
-            14 => p.drive = value,
-            15 => p.filter_type = FilterType::from(value as u8),
-            16 => p.unison_voices = (value.round() as i32).clamp(1, 7) as u8,
-            17 => p.unison_detune_cents = value.clamp(0.0, 50.0),
-            _ => {}
-        }
-        s.inner.set_params(p);
+        s.inner.set_param_by_id(param, value);
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_note_on_ch(
+    synth: *mut DspLabSynth,
+    channel: u8,
+    midi_note: i32,
+    velocity: f32,
+) {
+    if let Some(s) = synth.as_mut() {
+        s.inner.note_on_ch(channel, midi_note, velocity);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_note_off_ch(
+    synth: *mut DspLabSynth,
+    channel: u8,
+    midi_note: i32,
+) {
+    if let Some(s) = synth.as_mut() {
+        s.inner.note_off_ch(channel, midi_note);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_set_ch_expression(
+    synth: *mut DspLabSynth,
+    channel: u8,
+    pitch_bend_norm: f32,
+    timbre: f32,
+    pressure: f32,
+) {
+    if let Some(s) = synth.as_mut() {
+        s.inner
+            .set_ch_expression(channel, pitch_bend_norm, timbre, pressure);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_render_events(
+    synth: *mut DspLabSynth,
+    events: *const DspLabScheduledEvent,
+    num_events: usize,
+    out_l: *mut f32,
+    out_r: *mut f32,
+    total_frames: usize,
+) -> i32 {
+    let Some(s) = synth.as_mut() else {
+        return -1;
+    };
+    if num_events > 0 && events.is_null() {
+        return -1;
+    }
+    if total_frames > 0 && (out_l.is_null() || out_r.is_null() || out_l == out_r) {
+        return -1;
+    }
+
+    let evt_slice: &[ScheduledEvent] = if num_events == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(events.cast::<ScheduledEvent>(), num_events)
+    };
+    let (l_slice, r_slice): (&mut [f32], &mut [f32]) = if total_frames == 0 {
+        (&mut [], &mut [])
+    } else {
+        (
+            slice::from_raw_parts_mut(out_l, total_frames),
+            slice::from_raw_parts_mut(out_r, total_frames),
+        )
+    };
+
+    s.inner.render_events(evt_slice, l_slice, r_slice);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_export_snapshot(
+    synth: *const DspLabSynth,
+    out_snap: *mut DspLabPresetSnapshot,
+) -> i32 {
+    let (Some(s), Some(dst)) = (synth.as_ref(), out_snap.as_mut()) else {
+        return -1;
+    };
+    dst.values = s.inner.export_snapshot();
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_synth_import_snapshot(
+    synth: *mut DspLabSynth,
+    snap: *const DspLabPresetSnapshot,
+) -> i32 {
+    let (Some(s), Some(src)) = (synth.as_mut(), snap.as_ref()) else {
+        return -1;
+    };
+    s.inner.import_snapshot(&src.values);
+    0
 }
 
 #[no_mangle]
@@ -187,6 +317,22 @@ pub unsafe extern "C" fn dsplab_fx_reset(fx: *mut DspLabFx) {
 pub unsafe extern "C" fn dsplab_fx_set_param(fx: *mut DspLabFx, param_id: u32, value: f32) {
     if let Some(f) = fx.as_mut() {
         f.inner.set_param(param_id, value);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_fx_set_bypass_mask(fx: *mut DspLabFx, bypass_mask: u32) {
+    if let Some(f) = fx.as_mut() {
+        f.inner.set_bypass_mask(bypass_mask);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsplab_fx_get_bypass_mask(fx: *const DspLabFx) -> u32 {
+    if let Some(f) = fx.as_ref() {
+        f.inner.get_bypass_mask()
+    } else {
+        0
     }
 }
 
@@ -717,6 +863,166 @@ mod tests {
             );
             assert_eq!(rc_stem, 0);
             assert!(eq_l.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn ffi_wave6_symbols_roundtrip_and_gates() {
+        unsafe {
+            // E3: closed-form transfer functions & exact param readback across all 19 params
+            let synth = dsplab_synth_create(48_000.0, 256);
+            assert!(!synth.is_null());
+            assert_eq!(dsplab_synth_get_param(synth, 18), 48.0);
+
+            for pid in 0..19u32 {
+                let norm = match pid {
+                    0 => 0.5,
+                    15 => 1.0,
+                    16 => 3.0 / 6.0,
+                    _ => 0.625,
+                };
+                let phys = dsplab_param_norm_to_phys(pid, norm);
+                let rt = dsplab_param_phys_to_norm(pid, phys);
+                assert!((rt - norm).abs() < 1e-5, "pid={pid} norm={norm} phys={phys} rt={rt}");
+                dsplab_synth_set_param(synth, pid, phys);
+                assert!((dsplab_synth_get_param(synth, pid) - phys).abs() < 1e-5, "pid={pid}");
+            }
+
+            // E6: export & import snapshot into fresh instance -> bit-identical render
+            dsplab_synth_reset(synth);
+            let mut snap = DspLabPresetSnapshot::default();
+            assert_eq!(dsplab_synth_export_snapshot(synth, &mut snap), 0);
+            let synth2 = dsplab_synth_create(48_000.0, 256);
+            assert_eq!(dsplab_synth_import_snapshot(synth2, &snap), 0);
+
+            // E4 & E5: MPE channels 2 & 3 on same MIDI note 60 + automation + sustain + seek_flush
+            let events = [
+                DspLabScheduledEvent {
+                    frame_offset: 0,
+                    kind: 4, // Sustain ON
+                    channel: 0,
+                    int_arg: 1,
+                    f0: 0.0,
+                    f1: 0.0,
+                    f2: 0.0,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 0,
+                    kind: 0, // NoteOnCh ch=2 note=60
+                    channel: 2,
+                    int_arg: 60,
+                    f0: 0.85,
+                    f1: 0.0,
+                    f2: 0.0,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 0,
+                    kind: 0, // NoteOnCh ch=3 note=60
+                    channel: 3,
+                    int_arg: 60,
+                    f0: 0.85,
+                    f1: 0.0,
+                    f2: 0.0,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 0,
+                    kind: 2, // ChExpr ch=2 +0.25 bend
+                    channel: 2,
+                    int_arg: 0,
+                    f0: 0.25,
+                    f1: 0.2,
+                    f2: 0.4,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 0,
+                    kind: 2, // ChExpr ch=3 -0.25 bend
+                    channel: 3,
+                    int_arg: 0,
+                    f0: -0.25,
+                    f1: -0.2,
+                    f2: 0.1,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 200,
+                    kind: 3, // ParamSet cutoff
+                    channel: 0,
+                    int_arg: 1,
+                    f0: 3200.0,
+                    f1: 0.0,
+                    f2: 0.0,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 400,
+                    kind: 1, // NoteOffCh ch=2 note=60 (held by sustain)
+                    channel: 2,
+                    int_arg: 60,
+                    f0: 0.0,
+                    f1: 0.0,
+                    f2: 0.0,
+                },
+                DspLabScheduledEvent {
+                    frame_offset: 700,
+                    kind: 5, // SeekFlush
+                    channel: 0,
+                    int_arg: 0,
+                    f0: 0.0,
+                    f1: 0.0,
+                    f2: 0.0,
+                },
+            ];
+
+            let n = 1024usize;
+            let mut l1 = vec![0.0_f32; n];
+            let mut r1 = vec![0.0_f32; n];
+            let mut l2 = vec![0.0_f32; n];
+            let mut r2 = vec![0.0_f32; n];
+
+            assert_eq!(
+                dsplab_synth_render_events(
+                    synth,
+                    events.as_ptr(),
+                    events.len(),
+                    l1.as_mut_ptr(),
+                    r1.as_mut_ptr(),
+                    n
+                ),
+                0
+            );
+            assert_eq!(
+                dsplab_synth_render_events(
+                    synth2,
+                    events.as_ptr(),
+                    events.len(),
+                    l2.as_mut_ptr(),
+                    r2.as_mut_ptr(),
+                    n
+                ),
+                0
+            );
+
+            for i in 0..n {
+                assert!(l1[i].is_finite() && r1[i].is_finite());
+                assert_eq!(l1[i].to_bits(), l2[i].to_bits());
+                assert_eq!(r1[i].to_bits(), r2[i].to_bits());
+            }
+            assert_eq!(l1[900], 0.0);
+
+            // Also test direct channel MPE FFI entry points
+            dsplab_synth_note_on_ch(synth, 4, 67, 0.8);
+            dsplab_synth_set_ch_expression(synth, 4, 0.1, 0.0, 0.5);
+            dsplab_synth_note_off_ch(synth, 4, 67);
+
+            dsplab_synth_destroy(synth);
+            dsplab_synth_destroy(synth2);
+
+            // E7: FX dynamic bypass mask & PDC latency toggle
+            let fx = dsplab_fx_create(48_000.0, 256);
+            assert_eq!(dsplab_fx_get_bypass_mask(fx), 0);
+            assert_eq!(dsplab_fx_latency_samples(fx), 72);
+            dsplab_fx_set_bypass_mask(fx, 1 << 2);
+            assert_eq!(dsplab_fx_get_bypass_mask(fx), 1 << 2);
+            assert_eq!(dsplab_fx_latency_samples(fx), 0);
+            dsplab_fx_destroy(fx);
         }
     }
 }

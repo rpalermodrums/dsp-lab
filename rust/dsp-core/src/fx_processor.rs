@@ -2,11 +2,17 @@ use crate::dynamics_fx::LookaheadCompressorLimiter;
 use crate::fdn_reverb::FdnReverb8;
 use crate::modulation_fx::{StereoChorus, StereoPhaser};
 
+pub const FX_BYPASS_CHORUS: u32 = 1 << 0;
+pub const FX_BYPASS_PHASER: u32 = 1 << 1;
+pub const FX_BYPASS_COMP_LIMITER: u32 = 1 << 2;
+pub const FX_BYPASS_FDN_REVERB: u32 = 1 << 3;
+
 /// 2-in / 2-out stereo multi-effect chain:
 /// `StereoChorus -> StereoPhaser -> LookaheadCompressorLimiter -> FdnReverb8`.
 #[derive(Clone, Debug)]
 pub struct DspEffectProcessor {
     sample_rate: f64,
+    bypass_mask: u32,
     chorus: StereoChorus,
     phaser: StereoPhaser,
     dynamics: LookaheadCompressorLimiter,
@@ -23,6 +29,7 @@ impl DspEffectProcessor {
     pub fn new() -> Self {
         let mut fx = Self {
             sample_rate: 48_000.0,
+            bypass_mask: 0,
             chorus: StereoChorus::new(),
             phaser: StereoPhaser::new(),
             dynamics: LookaheadCompressorLimiter::new(),
@@ -45,6 +52,34 @@ impl DspEffectProcessor {
         self.phaser.reset();
         self.dynamics.reset();
         self.reverb.reset();
+    }
+
+    /// Sets dynamic stage-bypass bitmask (`Gate E7`):
+    /// - `bit 0` (`1`): `StereoChorus`
+    /// - `bit 1` (`2`): `StereoPhaser`
+    /// - `bit 2` (`4`): `LookaheadCompressorLimiter` (drops `latency_samples()` to `0`)
+    /// - `bit 3` (`8`): `FdnReverb8` (excludes FDN tail from `tail_samples()`)
+    #[inline]
+    pub fn set_bypass_mask(&mut self, mask: u32) {
+        let newly_bypassed = mask & !self.bypass_mask;
+        if (newly_bypassed & FX_BYPASS_CHORUS) != 0 {
+            self.chorus.reset();
+        }
+        if (newly_bypassed & FX_BYPASS_PHASER) != 0 {
+            self.phaser.reset();
+        }
+        if (newly_bypassed & FX_BYPASS_COMP_LIMITER) != 0 {
+            self.dynamics.reset();
+        }
+        if (newly_bypassed & FX_BYPASS_FDN_REVERB) != 0 {
+            self.reverb.reset();
+        }
+        self.bypass_mask = mask;
+    }
+
+    #[inline]
+    pub fn get_bypass_mask(&self) -> u32 {
+        self.bypass_mask
     }
 
     /// Parameter mapping matching C ABI (`dsplab_fx_set_param`):
@@ -72,13 +107,31 @@ impl DspEffectProcessor {
 
     #[inline]
     pub fn latency_samples(&self) -> usize {
-        self.dynamics.latency_samples()
+        if (self.bypass_mask & FX_BYPASS_COMP_LIMITER) != 0 {
+            0
+        } else {
+            self.dynamics.latency_samples()
+        }
     }
 
     #[inline]
     pub fn tail_samples(&self) -> usize {
-        let chorus_tail = (self.sample_rate * 0.03) as usize;
-        self.dynamics.latency_samples() + chorus_tail + self.reverb.tail_samples()
+        let chorus_tail = if (self.bypass_mask & FX_BYPASS_CHORUS) != 0 {
+            0
+        } else {
+            (self.sample_rate * 0.03) as usize
+        };
+        let dyn_tail = if (self.bypass_mask & FX_BYPASS_COMP_LIMITER) != 0 {
+            0
+        } else {
+            self.dynamics.latency_samples()
+        };
+        let rev_tail = if (self.bypass_mask & FX_BYPASS_FDN_REVERB) != 0 {
+            0
+        } else {
+            self.reverb.tail_samples()
+        };
+        dyn_tail + chorus_tail + rev_tail
     }
 
     #[inline]
@@ -103,10 +156,26 @@ impl DspEffectProcessor {
 
     #[inline]
     pub fn process_sample_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
-        let (c_l, c_r) = self.chorus.process_sample_stereo(in_l, in_r);
-        let (p_l, p_r) = self.phaser.process_sample_stereo(c_l, c_r);
-        let (d_l, d_r) = self.dynamics.process_sample_stereo(p_l, p_r);
-        self.reverb.process_sample_stereo(d_l, d_r)
+        let (c_l, c_r) = if (self.bypass_mask & FX_BYPASS_CHORUS) == 0 {
+            self.chorus.process_sample_stereo(in_l, in_r)
+        } else {
+            (in_l, in_r)
+        };
+        let (p_l, p_r) = if (self.bypass_mask & FX_BYPASS_PHASER) == 0 {
+            self.phaser.process_sample_stereo(c_l, c_r)
+        } else {
+            (c_l, c_r)
+        };
+        let (d_l, d_r) = if (self.bypass_mask & FX_BYPASS_COMP_LIMITER) == 0 {
+            self.dynamics.process_sample_stereo(p_l, p_r)
+        } else {
+            (p_l, p_r)
+        };
+        if (self.bypass_mask & FX_BYPASS_FDN_REVERB) == 0 {
+            self.reverb.process_sample_stereo(d_l, d_r)
+        } else {
+            (d_l, d_r)
+        }
     }
 
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
@@ -160,5 +229,42 @@ mod tests {
             .map(|(&l, &r)| (l as f64) * (l as f64) + (r as f64) * (r as f64))
             .sum();
         assert!(tail_energy > 1e-2, "expected sustained FDN reverb tail, energy={tail_energy}");
+    }
+
+    #[test]
+    fn e7_dynamic_bypass_mask_toggles_pdc_latency_and_reverb_tail() {
+        let mut fx = DspEffectProcessor::new();
+        fx.prepare(48_000.0, 256);
+        assert_eq!(fx.get_bypass_mask(), 0);
+        assert_eq!(fx.latency_samples(), 72);
+        let full_tail = fx.tail_samples();
+
+        // Bypass chorus + phaser + reverb, leaving ONLY lookahead limiter active -> peak at frame 72
+        fx.set_bypass_mask(FX_BYPASS_CHORUS | FX_BYPASS_PHASER | FX_BYPASS_FDN_REVERB);
+        assert_eq!(fx.latency_samples(), 72);
+        assert!(fx.tail_samples() < full_tail);
+
+        let mut imp = vec![0.0_f32; 128];
+        imp[0] = 0.5;
+        let mut out_l = vec![0.0_f32; 128];
+        let mut out_r = vec![0.0_f32; 128];
+        fx.process(&imp, &imp, &mut out_l, &mut out_r);
+        let peak_idx_72 = out_l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap()
+            .0;
+        assert_eq!(peak_idx_72, 72);
+
+        // Now also bypass comp/limiter (bit 2) -> latency drops to 0, impulse peak lands at frame 0
+        fx.set_bypass_mask(
+            FX_BYPASS_CHORUS | FX_BYPASS_PHASER | FX_BYPASS_COMP_LIMITER | FX_BYPASS_FDN_REVERB,
+        );
+        assert_eq!(fx.latency_samples(), 0);
+        assert_eq!(fx.tail_samples(), 0);
+        fx.process(&imp, &imp, &mut out_l, &mut out_r);
+        assert_eq!(out_l[0], 0.5);
+        assert!(out_l[1..].iter().all(|&x| x == 0.0));
     }
 }

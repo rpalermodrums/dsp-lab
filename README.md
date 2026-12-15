@@ -15,11 +15,11 @@ cpp/plugin/          AU / VST3 / optional CLAP / Standalone polyphonic synth plu
 rust/dsp-core/       Pure Rust DSP core + unit tests + zero-allocation RT test harness (rt_no_alloc)
 rust/dsp-cli/        Rust 30s 8-voice throughput benchmark
 rust/dsp-rt/         Cross-platform standalone real-time audio engine (cpal + SpscRingBuffer + --self-test)
-rust/dsp-ffi/        Rust cdylib exposing the identical extern "C" ABI (synth, stereo FX, sample zones, offline sinc/pvoc/AURAL/stem-EQ)
+rust/dsp-ffi/        Rust cdylib exposing the identical extern "C" ABI (synth, MPE/snapshots/event-render, stereo FX bypass, sample zones, offline sinc/pvoc/AURAL/stem-EQ)
 rust/dsp-wasm/       Rust WebAssembly module with zero-GC linear-memory scratch buffers + FDN reverb/chorus
-adapters/python/     Zero-dependency Python FFI & Pocket-contract adapter (PolySynthEngine, StereoFxEngine, SampleZonePlayer, pocket_adapters, RenderEngine, ProcessorChain, StreamingWavWriter)
+adapters/python/     Zero-dependency Python FFI, multi-timbral reference renderer (dsplab_reference/v1), Pocket Gates E3-E7 suite & offline DSP bridge
 adapters/typescript/ TypeScript WASM wrapper, Node runner & browser AudioWorklet studio demo
-presets/             Canonical dsplab.preset/v1 JSON factory presets shared across all targets
+presets/             Canonical dsplab.preset/v1 JSON factory & voicing/MPE reference presets shared across all targets
 ```
 
 ## Implemented DSP Modules
@@ -37,6 +37,9 @@ presets/             Canonical dsplab.preset/v1 JSON factory presets shared acro
   - **`dsplab_pvoc_transient/v1` (`TransientPhaseVocoder`, `warp_wav_with_preroll`):** Pitch-preserving 1024-pt Radix-2 FFT / 75% Hann COLA stereo time-stretcher with identity phase-locking around local magnitude peaks, spectral-flux (`> 2.5x` running average) transient phase reset, integer-bar `quantized_pre_roll_beats`, Beat-1-anchored `build_preroll_warp_markers`, and sealed `dsplab.dsp-preroll-warp/v1` receipts.
   - **`dsplab_aural_measure/v1` (`measure_aural_buffers`, `measure_aural_wav`):** Objective acoustic analyzer over half-open `[start_frame, end_frame)` intervals emitting strictly typed `evidence_kind: "measurement"` (`dsplab.aural-measurement/v1`)—**ITU-R BS.1770-4** two-stage K-weighted momentary (400 ms), short-term (3.0 s), and two-stage gated integrated loudness (`LUFS`), **4x polyphase FIR inter-sample True-Peak (`dBTP`)** with exact `true_peak_frame`, and **512-pt Hann STFT** power-weighted `spectral_centroid_hz` & half-wave-rectified `mean_spectral_flux`.
   - **`dsplab_stem_eq/v1` (`extract_stem_mid_side_eq`):** Non-overwriting zero-phase forward-backward SVF (`filtfilt`) Mid-Side stem isolator and highpass/lowpass EQ emitting `dsplab.stem-eq/v1` receipts (> 40 dB Mid-vs-Side isolation), plus declarative `capabilities_list()` (`dsplab.capabilities/v1`) for Pocket `discover_dsp_adapters()` auto-discovery and `dsp_pocket_cli` in C++.
+- **Multi-Timbral Reference Renderer & "Glass-Box" Qualification Fixture (`dsplab_reference/v1`, Gates `E3`–`E7`, `reference_renderer.py`)**
+  - **`dsplab_reference/v1` (`qn_to_frame`, `midi_reference_render_wav`, `midi_reference_compare_wavs`):** Exact `fractions.Fraction` step-tempo piecewise quarter-note-to-frame integration (zero floating-point accumulation drift), sample-accurate sub-block event scheduler (`dsplab_synth_render_events` dispatching `NoteOnCh`, `NoteOffCh`, `ChExpr`, `ParamSet`, `Sustain`, and `SeekFlush`), optional `SampleZonePlayer` pad-kit bus mixing, overwrite-refusing (`FileExistsError`) SHA-256-sealed WAV receipts (`dsplab.midi-reference-render/v1`, AURAL `measurement` sidecar, `human_listening: "not_performed"`), and frame-locked candidate voicing comparison (`dsplab.midi-reference-compare/v1`) for `pocket practice-review`.
+  - **Pocket Gates `E3`–`E7` Glass-Box Qualification (`test_glassbox_gates.py`):** Dual-backend (`rust` and `cpp`) qualification across **`E3`** closed-form `[0, 1] <-> physical` parameter transfer functions (`dsplab_param_norm_to_phys` / `dsplab_param_phys_to_norm`), exact `dsplab_synth_get_param` readback for all 19 parameters `0..18`, and AURAL `spectral_centroid_hz` acoustic verification; **`E4`** sample-accurate parameter automation curves & sub-block `frame_offset` shift invariance; **`E5`** MPE member-channel isolation (`note_on_ch` / `note_off_ch` / `set_ch_expression` with simultaneous identical MIDI note `60` bent `+12 st` vs `-12 st`), `CC64` sustain hold, and click-free loop-boundary `SeekFlush`; **`E6`** lossless 20-float `DspLabPresetSnapshot` & relocatable `dsplab.preset/v1` JSON round-trip (including C++ -> Rust portability); and **`E7`** dynamic 2-in/2-out FX bypass topology (`dsplab_fx_set_bypass_mask`) with exact `72 -> 0` PDC `latency_samples` impulse alignment and `< -60 dBFS` FDN reverb tail bounds.
 - **Filters & Nonlinear / Analog Modeling (`TptSvf`, `LadderFilter`, `OversampledSaturator`, `Oversampler<N>`, `WdfDiodeClipper`)**
   - 12 dB/oct Topology-Preserving Transform State-Variable Filter (`TptSvf`) and 24 dB/oct 4-pole nonlinear ZDF Moog-style `LadderFilter`.
   - Generalized `Oversampler<N>` (`2x`/`4x`), 2x oversampled soft-clipping saturator, and Wave Digital Filter (`WdfDiodeClipper`) passive RC + antiparallel diode clipper.
@@ -48,7 +51,7 @@ presets/             Canonical dsplab.preset/v1 JSON factory presets shared acro
   - Cross-platform `rust/dsp-rt` (`cpal`) and macOS CoreAudio `cpp/engine/dsp_rt_engine` standalone real-time engines with lock-free command queues, callback jitter/xrun telemetry, and `--self-test` verification.
   - Wait-free `SpscRingBuffer<T, N>` & `TripleBuffer<T>`, Rust `rt_no_alloc` counting-allocator test harness, and C++ `[[clang::nonblocking]]` (`DSPLAB_NONBLOCKING`) + optional Clang RTSan (`-DDSP_LAB_ENABLE_RTSAN=ON`).
 - **Polyglot Tooling & Interactive Web Studio**
-  - **Python (`adapters/python/`):** `PolySynthEngine` (typed properties, `set_sustain`, `panic`, `seek_flush` + `backend="rust"|"cpp"`), `StereoFxEngine` (2-in/2-out FX + `latency_samples`/`tail_samples`), `SampleZonePlayer` (`[start_frame, end_frame)` + choke groups + `velocity_sensitivity`), Pocket-contract offline adapters (`capabilities_list`, `resample_wav`, `warp_wav_with_preroll`, `measure_aural_buffers`, `measure_aural_wav`, `extract_stem_mid_side_eq`), offline `RenderEngine`, `ProcessorChain`, `StreamingWavWriter`, and `dsplab.preset/v1` loader.
+  - **Python (`adapters/python/`):** `PolySynthEngine` (typed properties, channel-scoped MPE `note_on_ch`/`note_off_ch`/`set_ch_expression`, `get_param`, `set_sustain`, `panic`, `seek_flush` + `backend="rust"|"cpp"`), `StereoFxEngine` (2-in/2-out FX + dynamic `bypass_mask` + `latency_samples`/`tail_samples`), `SampleZonePlayer` (`[start_frame, end_frame)` + choke groups + `velocity_sensitivity`), `dsplab_reference/v1` multi-timbral reference renderer (`qn_to_frame`, `midi_reference_render_wav`, `midi_reference_compare_wavs`), Pocket-contract offline adapters (`capabilities_list`, `resample_wav`, `warp_wav_with_preroll`, `measure_aural_buffers`, `measure_aural_wav`, `extract_stem_mid_side_eq`), offline `RenderEngine`, `ProcessorChain`, `StreamingWavWriter`, and `dsplab.preset/v1` loader.
   - **Browser Demo (`adapters/typescript/web-demo/`):** `AudioWorklet` WASM synth with `SharedArrayBuffer` lock-free oscilloscope (`Atomics` + `COOP`/`COEP` headers, automatic `AnalyserNode` fallback), **8x8 FDN Reverb & Stereo Chorus** controls, **Sustain Hold (`CC64` / Shift)** toggle + Panic, `AudioParam` descriptors, WebMIDI (Notes, CC 64/74/71, Pitch Bend, Aftertouch), interactive **X/Y Expressive Pad**, factory presets, and URL-hash patch sharing.
 
 ## Quick Commands
@@ -104,17 +107,17 @@ cmake --build build-plugin --parallel
 ./rust/target/release/dsp-cli
 ```
 
-### Python FFI Parity & DSP Quality Suite
+### Python FFI Parity, DSP Quality & Pocket Gates `E3`–`E7` Qualification Suites
 
 ```bash
 # Ensure C++ and Rust shared libraries are built
 cmake --build build-plugin --target dsp_core_shared
 (cd rust && cargo build --release -p dsp-ffi)
 
-# Run C++ vs. Rust sample-parity check and full 14-part DSP quality suite (a)-(n)
-# (parity, timed chords, presets, chains, WAV, unison, MPE, CC64 sustain/panic, StereoFxEngine/FDN, SampleZonePlayer, sinc, pvoc, BS.1770-4 AURAL, stem-EQ)
+# Run C++ vs. Rust sample-parity check, 14-part DSP quality suite (a)-(n), and Wave 6 Glass-Box Gates E3-E7 + dsplab_reference/v1 suite
 python3 adapters/python/tests/test_adapter.py
 python3 adapters/python/tests/test_dsp_quality.py
+python3 adapters/python/tests/test_glassbox_gates.py
 ```
 
 ### WASM Build, Node Runner & Browser Studio (`SharedArrayBuffer` + WebMIDI + FDN Reverb + X/Y Pad)

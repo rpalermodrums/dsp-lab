@@ -29,7 +29,8 @@ typedef enum dsplab_param_id {
   DSPLAB_PARAM_DRIVE = 14,
   DSPLAB_PARAM_FILTER_TYPE = 15,
   DSPLAB_PARAM_UNISON_VOICES = 16,
-  DSPLAB_PARAM_UNISON_DETUNE_CENTS = 17
+  DSPLAB_PARAM_UNISON_DETUNE_CENTS = 17,
+  DSPLAB_PARAM_PITCH_BEND_RANGE_SEMIS = 18
 } dsplab_param_id_t;
 
 typedef enum dsplab_fx_param_id {
@@ -113,6 +114,57 @@ int32_t dsplab_stem_eq_mid_side(
     double sample_rate, float hp_hz, float lp_hz,
     float mid_gain, float side_gain,
     float* out_l, float* out_r);
+
+/* Wave 6 Glass-Box Qualification (E3-E7) & Multi-Channel Reference Rendering C ABI */
+typedef enum dsplab_event_kind {
+  DSPLAB_EVT_NOTE_ON_CH = 0,
+  DSPLAB_EVT_NOTE_OFF_CH = 1,
+  DSPLAB_EVT_CH_EXPR = 2,
+  DSPLAB_EVT_PARAM_SET = 3,
+  DSPLAB_EVT_SUSTAIN = 4,
+  DSPLAB_EVT_SEEK_FLUSH = 5
+} dsplab_event_kind_t;
+
+typedef enum dsplab_fx_bypass_bit {
+  DSPLAB_FX_BYPASS_CHORUS = (1u << 0),
+  DSPLAB_FX_BYPASS_PHASER = (1u << 1),
+  DSPLAB_FX_BYPASS_COMP_LIMITER = (1u << 2),
+  DSPLAB_FX_BYPASS_FDN_REVERB = (1u << 3)
+} dsplab_fx_bypass_bit_t;
+
+typedef struct dsplab_scheduled_event {
+  size_t frame_offset;
+  uint8_t kind;     // 0=NoteOnCh, 1=NoteOffCh, 2=ChExpr, 3=ParamSet, 4=Sustain, 5=SeekFlush
+  uint8_t channel;
+  int32_t int_arg;  // midi_note or param_id or sustain_down
+  float f0;         // velocity or param_value or pitch_bend_norm
+  float f1;         // timbre
+  float f2;         // pressure
+} dsplab_scheduled_event_t;
+
+typedef struct dsplab_preset_snapshot {
+  float values[20];
+} dsplab_preset_snapshot_t;
+
+float dsplab_param_norm_to_phys(uint32_t param_id, float norm);
+float dsplab_param_phys_to_norm(uint32_t param_id, float phys);
+float dsplab_synth_get_param(const dsplab_synth_t* synth, uint32_t param_id);
+
+void dsplab_synth_note_on_ch(dsplab_synth_t* synth, uint8_t channel, int32_t midi_note, float velocity);
+void dsplab_synth_note_off_ch(dsplab_synth_t* synth, uint8_t channel, int32_t midi_note);
+void dsplab_synth_set_ch_expression(dsplab_synth_t* synth, uint8_t channel,
+                                    float pitch_bend_norm, float timbre, float pressure);
+
+int32_t dsplab_synth_render_events(
+    dsplab_synth_t* synth,
+    const dsplab_scheduled_event_t* events, size_t num_events,
+    float* out_l, float* out_r, size_t total_frames);
+
+int32_t dsplab_synth_export_snapshot(const dsplab_synth_t* synth, dsplab_preset_snapshot_t* out_snap);
+int32_t dsplab_synth_import_snapshot(dsplab_synth_t* synth, const dsplab_preset_snapshot_t* snap);
+
+void dsplab_fx_set_bypass_mask(dsplab_fx_t* fx, uint32_t bypass_mask);
+uint32_t dsplab_fx_get_bypass_mask(const dsplab_fx_t* fx);
 
 #ifdef __cplusplus
 }

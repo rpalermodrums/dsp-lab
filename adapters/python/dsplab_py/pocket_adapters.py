@@ -35,6 +35,20 @@ _WAVE5_SYMBOLS: tuple[str, ...] = (
     "dsplab_stem_eq_mid_side",
 )
 
+_WAVE6_SYMBOLS: tuple[str, ...] = (
+    "dsplab_param_norm_to_phys",
+    "dsplab_param_phys_to_norm",
+    "dsplab_synth_get_param",
+    "dsplab_synth_note_on_ch",
+    "dsplab_synth_note_off_ch",
+    "dsplab_synth_set_ch_expression",
+    "dsplab_synth_render_events",
+    "dsplab_synth_export_snapshot",
+    "dsplab_synth_import_snapshot",
+    "dsplab_fx_set_bypass_mask",
+    "dsplab_fx_get_bypass_mask",
+)
+
 
 class DspLabAuralMetrics(ctypes.Structure):
     """ctypes layout matching `dsplab_aural_metrics_t` across C++20 and Rust FFI."""
@@ -174,8 +188,10 @@ def _probe_backend_status(backend: BackendName) -> dict[str, Any]:
             "available": False,
             "path": None,
             "wave5_ready": False,
+            "wave6_ready": False,
             "synth_ready": False,
             "missing_symbols": list(_WAVE5_SYMBOLS),
+            "missing_wave6_symbols": list(_WAVE6_SYMBOLS),
         }
 
     try:
@@ -185,18 +201,22 @@ def _probe_backend_status(backend: BackendName) -> dict[str, Any]:
             "available": False,
             "path": str(path),
             "wave5_ready": False,
+            "wave6_ready": False,
             "synth_ready": False,
             "error": str(exc),
         }
 
     missing = [sym for sym in _WAVE5_SYMBOLS if not hasattr(lib, sym)]
+    missing_w6 = [sym for sym in _WAVE6_SYMBOLS if not hasattr(lib, sym)]
     synth_ready = hasattr(lib, "dsplab_synth_create")
     return {
         "available": True,
         "path": str(path),
         "wave5_ready": len(missing) == 0,
+        "wave6_ready": synth_ready and len(missing_w6) == 0,
         "synth_ready": synth_ready,
         "missing_symbols": missing,
+        "missing_wave6_symbols": missing_w6,
     }
 
 
@@ -210,13 +230,13 @@ def capabilities_list() -> dict[str, Any]:
         for name, st in (("rust", rust_status), ("cpp", cpp_status))
         if st["available"] and st["wave5_ready"]
     ]
-    synth_backends = [
+    wave6_backends = [
         name
         for name, st in (("rust", rust_status), ("cpp", cpp_status))
-        if st["available"] and st["synth_ready"]
+        if st["available"] and st["wave6_ready"]
     ]
     wave5_avail = len(wave5_backends) > 0
-    synth_avail = len(synth_backends) > 0
+    wave6_avail = len(wave6_backends) > 0
 
     profiles: dict[str, dict[str, Any]] = {
         PROFILE_SINC: {
@@ -269,20 +289,22 @@ def capabilities_list() -> dict[str, Any]:
         PROFILE_REFERENCE: {
             "profile": PROFILE_REFERENCE,
             "kind": "reference_render",
-            "available": synth_avail,
-            "backends": synth_backends,
+            "available": wave6_avail,
+            "wave6_ready": wave6_avail,
+            "backends": wave6_backends,
+            "gates_supported": ["E3", "E4", "E5", "E6", "E7"],
             "zero_implicit_mutation": True,
             "overwrite_refusal": True,
             "description": (
-                "Deterministic multi-voice reference synth, MPE, sample-zone, and 2-in/2-out "
-                "stereo FX renderer."
+                "Deterministic multi-timbral reference synth, MPE member-channel expression, "
+                "sample-accurate event scheduler, sample-zone pad bus, and 2-in/2-out stereo FX renderer."
             ),
         },
     }
 
     return {
         "schema": SCHEMA_CAPABILITIES,
-        "available": wave5_avail or synth_avail,
+        "available": wave5_avail or wave6_avail,
         "backends": {
             "rust": rust_status,
             "cpp": cpp_status,

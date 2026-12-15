@@ -2,10 +2,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use dsp_core::{
-    DspEffectProcessor, DspNode, FdnReverb8, FilterType, FixedModMatrix, KarplusStrongString,
-    LadderFilter, LookaheadCompressorLimiter, ModDest, ModSource, PolySynth, SampleZoneEngine,
-    Series, SpectralMode, SpscRingBuffer, StereoChorus, StereoPhaser, StftProcessor, SvfMode,
-    TptSvf, TripleBuffer, WdfDiodeClipper,
+    param_norm_to_phys, param_phys_to_norm, DspEffectProcessor, DspNode, FdnReverb8, FilterType,
+    FixedModMatrix, KarplusStrongString, LadderFilter, LookaheadCompressorLimiter, ModDest,
+    ModSource, PolySynth, SampleZoneEngine, ScheduledEvent, Series, SpectralMode, SpscRingBuffer,
+    StereoChorus, StereoPhaser, StftProcessor, SvfMode, TptSvf, TripleBuffer, WdfDiodeClipper,
+    EVT_CH_EXPR, EVT_NOTE_OFF_CH, EVT_NOTE_ON_CH, EVT_PARAM_SET, EVT_SEEK_FLUSH, EVT_SUSTAIN,
+    FX_BYPASS_CHORUS, FX_BYPASS_COMP_LIMITER, FX_BYPASS_FDN_REVERB, FX_BYPASS_PHASER, PARAM_COUNT,
 };
 
 struct CountingAlloc;
@@ -462,6 +464,159 @@ fn rt_sample_zone_engine_note_on_choke_and_process_zero_alloc() {
             sampler.process(&mut out_l, &mut out_r);
             sampler.note_off(42);
             sampler.process(&mut out_l, &mut out_r);
+        }
+    });
+
+    assert!(out_l.iter().all(|x| x.is_finite()));
+    assert!(out_r.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn rt_wave6_glassbox_mpe_ch_events_snapshots_zero_alloc() {
+    let mut synth = PolySynth::new();
+    synth.prepare(48_000.0, 512);
+    let mut synth2 = PolySynth::new();
+    synth2.prepare(48_000.0, 512);
+
+    let mut out_l = [0.0_f32; 512];
+    let mut out_r = [0.0_f32; 512];
+
+    let events = [
+        ScheduledEvent {
+            frame_offset: 0,
+            kind: EVT_SUSTAIN,
+            channel: 0,
+            int_arg: 1,
+            f0: 0.0,
+            f1: 0.0,
+            f2: 0.0,
+        },
+        ScheduledEvent {
+            frame_offset: 0,
+            kind: EVT_NOTE_ON_CH,
+            channel: 2,
+            int_arg: 60,
+            f0: 0.85,
+            f1: 0.0,
+            f2: 0.0,
+        },
+        ScheduledEvent {
+            frame_offset: 0,
+            kind: EVT_NOTE_ON_CH,
+            channel: 3,
+            int_arg: 60,
+            f0: 0.85,
+            f1: 0.0,
+            f2: 0.0,
+        },
+        ScheduledEvent {
+            frame_offset: 32,
+            kind: EVT_CH_EXPR,
+            channel: 2,
+            int_arg: 0,
+            f0: 0.25,
+            f1: 0.4,
+            f2: 0.6,
+        },
+        ScheduledEvent {
+            frame_offset: 64,
+            kind: EVT_CH_EXPR,
+            channel: 3,
+            int_arg: 0,
+            f0: -0.25,
+            f1: -0.3,
+            f2: 0.3,
+        },
+        ScheduledEvent {
+            frame_offset: 128,
+            kind: EVT_PARAM_SET,
+            channel: 0,
+            int_arg: 1,
+            f0: 2800.0,
+            f1: 0.0,
+            f2: 0.0,
+        },
+        ScheduledEvent {
+            frame_offset: 256,
+            kind: EVT_NOTE_OFF_CH,
+            channel: 2,
+            int_arg: 60,
+            f0: 0.0,
+            f1: 0.0,
+            f2: 0.0,
+        },
+        ScheduledEvent {
+            frame_offset: 384,
+            kind: EVT_SEEK_FLUSH,
+            channel: 0,
+            int_arg: 0,
+            f0: 0.0,
+            f1: 0.0,
+            f2: 0.0,
+        },
+    ];
+
+    assert_no_alloc(
+        "PolySynth param_map + note_on_ch + set_ch_expression + export/import_snapshot + render_events",
+        || {
+            for pid in 0..PARAM_COUNT {
+                let phys = param_norm_to_phys(pid, 0.5);
+                let _norm = param_phys_to_norm(pid, phys);
+                synth.set_param_by_id(pid, phys);
+                let _readback = synth.get_param_by_id(pid);
+            }
+
+            let snap = synth.export_snapshot();
+            synth2.import_snapshot(&snap);
+
+            synth.note_on_ch(2, 60, 0.8);
+            synth.note_on_ch(3, 60, 0.8);
+            synth.set_ch_expression(2, 0.25, 0.2, 0.4);
+            synth.set_ch_expression(3, -0.25, -0.2, 0.3);
+            synth.process(&mut out_l, &mut out_r);
+            synth.note_off_ch(2, 60);
+            synth.note_off_ch(3, 60);
+            synth.process(&mut out_l, &mut out_r);
+
+            synth2.render_events(&events, &mut out_l, &mut out_r);
+        },
+    );
+
+    assert!(out_l.iter().all(|x| x.is_finite()));
+    assert!(out_r.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn rt_wave6_fx_dynamic_bypass_mask_zero_alloc() {
+    let mut fx = DspEffectProcessor::new();
+    fx.prepare(48_000.0, 256);
+
+    let mut in_l = [0.0_f32; 256];
+    let mut in_r = [0.0_f32; 256];
+    for i in 0..256 {
+        in_l[i] = ((i as f32) * 0.1).sin() * 0.9;
+        in_r[i] = ((i as f32) * 0.13).cos() * 0.9;
+    }
+    let mut out_l = [0.0_f32; 256];
+    let mut out_r = [0.0_f32; 256];
+
+    let masks = [
+        0,
+        FX_BYPASS_CHORUS,
+        FX_BYPASS_CHORUS | FX_BYPASS_PHASER,
+        FX_BYPASS_COMP_LIMITER,
+        FX_BYPASS_COMP_LIMITER | FX_BYPASS_FDN_REVERB,
+        FX_BYPASS_CHORUS | FX_BYPASS_PHASER | FX_BYPASS_COMP_LIMITER | FX_BYPASS_FDN_REVERB,
+        0,
+    ];
+
+    assert_no_alloc("DspEffectProcessor::set_bypass_mask + latency/tail + process", || {
+        for &m in &masks {
+            fx.set_bypass_mask(m);
+            assert_eq!(fx.get_bypass_mask(), m);
+            let _lat = fx.latency_samples();
+            let _tail = fx.tail_samples();
+            fx.process(&in_l, &in_r, &mut out_l, &mut out_r);
         }
     });
 

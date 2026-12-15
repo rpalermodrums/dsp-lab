@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,7 @@
 #include "dsplab/offline_ops.hpp"
 #include "dsplab/oscillator.hpp"
 #include "dsplab/oversampler.hpp"
+#include "dsplab/param_map.hpp"
 #include "dsplab/phase_vocoder.hpp"
 #include "dsplab/poly_synth.hpp"
 #include "dsplab/sample_zone_engine.hpp"
@@ -1418,6 +1421,316 @@ void testAuralMeasureAndStemEq() {
         "Side stem isolation expected > 40 dB, got " + std::to_string(sideIsoDb) + " dB");
 }
 
+void testWave6GlassBoxGatesE3ToE7() {
+  constexpr double kTwoPi = 6.28318530717958647692528676655900576;
+  constexpr double kSr = 48000.0;
+
+  // ---- Gate E3: Closed-form [0, 1] <-> physical transfer functions & exact param readback ----
+  {
+    dsplab_synth_t* s = dsplab_synth_create(kSr, 256);
+    check(s != nullptr, "Gate E3: dsplab_synth_create failed");
+    check(std::fabs(dsplab_synth_get_param(s, DSPLAB_PARAM_PITCH_BEND_RANGE_SEMIS) - 48.0f) < 1e-6f,
+          "Gate E3: default PITCH_BEND_RANGE_SEMIS must be 48.0f");
+
+    for (uint32_t id = 0; id < dsplab::kNumSynthParams; ++id) {
+      // Clamping checks at out-of-range normalized bounds
+      check(std::fabs(dsplab_param_norm_to_phys(id, -0.5f) - dsplab_param_norm_to_phys(id, 0.0f)) < 1e-6f,
+            "Gate E3: norm < 0 clamping failed for param " + std::to_string(id));
+      check(std::fabs(dsplab_param_norm_to_phys(id, 1.5f) - dsplab_param_norm_to_phys(id, 1.0f)) < 1e-6f,
+            "Gate E3: norm > 1 clamping failed for param " + std::to_string(id));
+
+      const bool isStepped = (id == 0 || id == 15 || id == 16);
+      if (!isStepped) {
+        float prevPhys = -1.0e30f;
+        for (int step = 0; step <= 20; ++step) {
+          const float norm = static_cast<float>(step) / 20.0f;
+          const float phys = dsplab_param_norm_to_phys(id, norm);
+          const float rtNorm = dsplab_param_phys_to_norm(id, phys);
+          check(std::fabs(rtNorm - norm) < 1.0e-5f,
+                "Gate E3: continuous norm->phys->norm round-trip >= 1e-5 for param " + std::to_string(id) +
+                    " at norm=" + std::to_string(norm) + ", got " + std::to_string(rtNorm));
+          check(phys > prevPhys, "Gate E3: non-monotonic norm_to_phys for param " + std::to_string(id));
+          prevPhys = phys;
+
+          dsplab_synth_set_param(s, static_cast<dsplab_param_id_t>(id), phys);
+          const float readback = dsplab_synth_get_param(s, id);
+          check(std::fabs(readback - phys) < 1.0e-6f,
+                "Gate E3: dsplab_synth_get_param readback mismatch for param " + std::to_string(id));
+        }
+      } else {
+        const int numSteps = (id == 0) ? 2 : ((id == 15) ? 1 : 6);
+        for (int step = 0; step <= numSteps; ++step) {
+          const float norm = static_cast<float>(step) / static_cast<float>(numSteps);
+          const float phys = dsplab_param_norm_to_phys(id, norm);
+          const float rtNorm = dsplab_param_phys_to_norm(id, phys);
+          check(std::fabs(rtNorm - norm) < 1.0e-5f,
+                "Gate E3: stepped norm->phys->norm round-trip >= 1e-5 for param " + std::to_string(id));
+          dsplab_synth_set_param(s, static_cast<dsplab_param_id_t>(id), phys);
+          const float readback = dsplab_synth_get_param(s, id);
+          check(std::fabs(readback - phys) < 1.0e-6f,
+                "Gate E3: stepped dsplab_synth_get_param readback mismatch for param " + std::to_string(id));
+        }
+      }
+    }
+    dsplab_synth_destroy(s);
+  }
+
+  // ---- Gate E4: Sample-accurate sub-block event dispatch via dsplab_synth_render_events ----
+  {
+    constexpr size_t kFrames = 1200;
+    dsplab_synth_t* sEvt = dsplab_synth_create(kSr, 256);
+    dsplab_synth_t* sRef = dsplab_synth_create(kSr, 256);
+
+    const std::vector<dsplab_scheduled_event_t> evts = {
+        {173, DSPLAB_EVT_NOTE_ON_CH, 1, 60, 0.85f, 0.0f, 0.0f},
+        {250, DSPLAB_EVT_PARAM_SET, 0, DSPLAB_PARAM_CUTOFF_HZ, 900.0f, 0.0f, 0.0f},
+        {411, DSPLAB_EVT_PARAM_SET, 0, DSPLAB_PARAM_CUTOFF_HZ, 3600.0f, 0.0f, 0.0f},
+        {619, DSPLAB_EVT_CH_EXPR, 1, 0, 0.125f, 0.4f, 0.5f},
+        {907, DSPLAB_EVT_NOTE_OFF_CH, 1, 60, 0.0f, 0.0f, 0.0f},
+    };
+
+    std::vector<float> evtL(kFrames, 99.0f), evtR(kFrames, 99.0f);
+    check(dsplab_synth_render_events(sEvt, evts.data(), evts.size(), evtL.data(), evtR.data(), kFrames) == 0,
+          "Gate E4: dsplab_synth_render_events failed");
+
+    // Pre-onset frames [0, 173) must be exact zero; frame >= 173 must produce audible signal
+    float preOnsetPeak = 0.0f;
+    for (size_t i = 0; i < 173; ++i) {
+      preOnsetPeak = std::max({preOnsetPeak, std::fabs(evtL[i]), std::fabs(evtR[i])});
+    }
+    check(preOnsetPeak == 0.0f, "Gate E4: expected exact silence prior to frame_offset=173");
+    float activeEnergy = 0.0f;
+    for (size_t i = 173; i < 900; ++i) {
+      activeEnergy += evtL[i] * evtL[i];
+    }
+    check(activeEnergy > 0.1f, "Gate E4: expected audible signal after scheduled NoteOnCh");
+
+    // Manual sub-span reference render must match bit-for-bit
+    std::vector<float> refL(kFrames, 0.0f), refR(kFrames, 0.0f);
+    dsplab_synth_process(sRef, refL.data(), refR.data(), 173);
+    dsplab_synth_note_on_ch(sRef, 1, 60, 0.85f);
+    dsplab_synth_process(sRef, refL.data() + 173, refR.data() + 173, 250 - 173);
+    dsplab_synth_set_param(sRef, DSPLAB_PARAM_CUTOFF_HZ, 900.0f);
+    dsplab_synth_process(sRef, refL.data() + 250, refR.data() + 250, 411 - 250);
+    dsplab_synth_set_param(sRef, DSPLAB_PARAM_CUTOFF_HZ, 3600.0f);
+    dsplab_synth_process(sRef, refL.data() + 411, refR.data() + 411, 619 - 411);
+    dsplab_synth_set_ch_expression(sRef, 1, 0.125f, 0.4f, 0.5f);
+    dsplab_synth_process(sRef, refL.data() + 619, refR.data() + 619, 907 - 619);
+    dsplab_synth_note_off_ch(sRef, 1, 60);
+    dsplab_synth_process(sRef, refL.data() + 907, refR.data() + 907, kFrames - 907);
+
+    float maxDiff = 0.0f;
+    for (size_t i = 0; i < kFrames; ++i) {
+      maxDiff = std::max({maxDiff, std::fabs(evtL[i] - refL[i]), std::fabs(evtR[i] - refR[i])});
+    }
+    check(maxDiff == 0.0f, "Gate E4: render_events diverged from exact sub-span reference: " + std::to_string(maxDiff));
+
+    dsplab_synth_destroy(sEvt);
+    dsplab_synth_destroy(sRef);
+  }
+
+  // ---- Gate E5: MPE Member-Channel Isolation (same note 60 on ch 2 & ch 3), CC64, & SeekFlush ----
+  {
+    dsplab_synth_t* s = dsplab_synth_create(kSr, 256);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_WAVEFORM, 0.0f); // pure Sine for exact frequency separation
+    dsplab_synth_set_param(s, DSPLAB_PARAM_CUTOFF_HZ, 16000.0f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_RESONANCE_Q, 0.707f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_FILTER_ENV_AMT, 0.0f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_LFO_DEPTH, 0.0f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DRIVE, 1.0f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DELAY_MIX, 0.0f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_ATTACK_SEC, 0.002f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_DECAY_SEC, 0.01f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_SUSTAIN_LEVEL, 1.0f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_RELEASE_SEC, 0.02f);
+    dsplab_synth_set_param(s, DSPLAB_PARAM_PITCH_BEND_RANGE_SEMIS, 48.0f);
+    dsplab_synth_reset(s);
+
+    auto measureToneAmp = [&](const std::vector<float>& buf, size_t s0, size_t s1, double freqHz) -> double {
+      const double omega = kTwoPi * freqHz / kSr;
+      const double invN = 1.0 / static_cast<double>(s1 - s0);
+      double re = 0.0;
+      double im = 0.0;
+      for (size_t i = s0; i < s1; ++i) {
+        const double w = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i - s0) * invN));
+        const double ang = omega * static_cast<double>(i);
+        re += static_cast<double>(buf[i]) * w * std::cos(ang);
+        im -= static_cast<double>(buf[i]) * w * std::sin(ang);
+      }
+      return 4.0 * std::hypot(re, im) * invN;
+    };
+
+    // Frame 0: CC64 down, Note 60 on ch 2 (+0.25 -> +12 st = 523.251 Hz) AND Note 60 on ch 3 (-0.25 -> -12 st = 130.813 Hz)
+    // Frame 4800: NoteOffCh on ch 2 while CC64 held -> ch 2 stays sustained!
+    // Frame 9600: Lift CC64 -> ch 2 releases while ch 3 stays active!
+    // Frame 14400: SeekFlush -> smooth ~3 ms fade to 0.0!
+    constexpr size_t kTotal = 15200;
+    const std::vector<dsplab_scheduled_event_t> mpeEvts = {
+        {0, DSPLAB_EVT_SUSTAIN, 0, 1, 0.0f, 0.0f, 0.0f},
+        {0, DSPLAB_EVT_NOTE_ON_CH, 2, 60, 0.8f, 0.0f, 0.0f},
+        {0, DSPLAB_EVT_CH_EXPR, 2, 0, 0.25f, 0.0f, 0.0f},
+        {0, DSPLAB_EVT_NOTE_ON_CH, 3, 60, 0.8f, 0.0f, 0.0f},
+        {0, DSPLAB_EVT_CH_EXPR, 3, 0, -0.25f, 0.0f, 0.0f},
+        {4800, DSPLAB_EVT_NOTE_OFF_CH, 2, 60, 0.0f, 0.0f, 0.0f},
+        {9600, DSPLAB_EVT_SUSTAIN, 0, 0, 0.0f, 0.0f, 0.0f},
+        {14400, DSPLAB_EVT_SEEK_FLUSH, 0, 0, 0.0f, 0.0f, 0.0f},
+    };
+
+    std::vector<float> outL(kTotal, 0.0f), outR(kTotal, 0.0f);
+    check(dsplab_synth_render_events(s, mpeEvts.data(), mpeEvts.size(), outL.data(), outR.data(), kTotal) == 0,
+          "Gate E5: dsplab_synth_render_events failed");
+
+    const double fC4 = 261.6255653;
+    const double fC5 = fC4 * 2.0; // ch 2 (+12 st)
+    const double fC3 = fC4 * 0.5; // ch 3 (-12 st)
+
+    // Window 1 [1000, 4600): both ch 2 (C5) and ch 3 (C3) active, unbent C4 absent
+    const double w1Hi = measureToneAmp(outL, 1000, 4600, fC5);
+    const double w1Lo = measureToneAmp(outL, 1000, 4600, fC3);
+    const double w1Mid = measureToneAmp(outL, 1000, 4600, fC4);
+    check(w1Hi > 0.06 && w1Lo > 0.06 && w1Mid < 0.005,
+          "Gate E5: MPE same-note ch 2 (+12 st) & ch 3 (-12 st) failed isolation: hi=" + std::to_string(w1Hi) +
+              ", lo=" + std::to_string(w1Lo) + ", mid=" + std::to_string(w1Mid));
+
+    // Window 2 [6000, 9400): ch 2 held by CC64 after NoteOffCh, both still sounding
+    const double w2Hi = measureToneAmp(outL, 6000, 9400, fC5);
+    const double w2Lo = measureToneAmp(outL, 6000, 9400, fC3);
+    check(w2Hi > 0.06 && w2Lo > 0.06,
+          "Gate E5: CC64 sustain failed to hold released ch 2 voice");
+
+    // Window 3 [11500, 14200): CC64 lifted -> ch 2 decayed, ch 3 still sounding!
+    const double w3Hi = measureToneAmp(outL, 11500, 14200, fC5);
+    const double w3Lo = measureToneAmp(outL, 11500, 14200, fC3);
+    check(w3Hi < 0.005 && w3Lo > 0.06,
+          "Gate E5: lifting CC64 should release ch 2 while keeping active ch 3 sounding: hi=" +
+              std::to_string(w3Hi) + ", lo=" + std::to_string(w3Lo));
+
+    // Post-SeekFlush [14650, 15200): exact silence after ~3 ms (144-sample) fade
+    float postFlushPeak = 0.0f;
+    for (size_t i = 14650; i < kTotal; ++i) {
+      postFlushPeak = std::max({postFlushPeak, std::fabs(outL[i]), std::fabs(outR[i])});
+    }
+    check(postFlushPeak == 0.0f,
+          "Gate E5: scheduled SeekFlush must reach exact zero after 3 ms ramp, got " + std::to_string(postFlushPeak));
+
+    dsplab_synth_destroy(s);
+  }
+
+  // ---- Gate E6: Lossless export_snapshot / import_snapshot bit-identical render ----
+  {
+    dsplab_synth_t* sA = dsplab_synth_create(kSr, 256);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_WAVEFORM, 2.0f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_CUTOFF_HZ, 2350.0f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_RESONANCE_Q, 3.4f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_ATTACK_SEC, 0.015f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_DECAY_SEC, 0.25f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_SUSTAIN_LEVEL, 0.6f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_RELEASE_SEC, 0.35f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_DELAY_TIME_SEC, 0.19f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_DELAY_FEEDBACK, 0.4f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_DELAY_MIX, 0.22f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_MASTER_GAIN, 0.42f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_FILTER_ENV_AMT, 0.55f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_LFO_RATE_HZ, 3.7f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_LFO_DEPTH, 0.14f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_DRIVE, 2.3f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_FILTER_TYPE, 1.0f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_UNISON_VOICES, 3.0f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_UNISON_DETUNE_CENTS, 16.0f);
+    dsplab_synth_set_param(sA, DSPLAB_PARAM_PITCH_BEND_RANGE_SEMIS, 24.0f);
+    dsplab_synth_reset(sA);
+
+    dsplab_preset_snapshot_t snap{};
+    check(dsplab_synth_export_snapshot(sA, &snap) == 0, "Gate E6: export_snapshot failed");
+    check(snap.values[19] == 0.0f, "Gate E6: reserved snapshot slot 19 must be 0.0f");
+
+    dsplab_synth_t* sB = dsplab_synth_create(kSr, 256);
+    check(dsplab_synth_import_snapshot(sB, &snap) == 0, "Gate E6: import_snapshot failed");
+
+    // Corrupted NaN snapshot must be rejected cleanly
+    dsplab_preset_snapshot_t badSnap = snap;
+    badSnap.values[1] = std::numeric_limits<float>::quiet_NaN();
+    check(dsplab_synth_import_snapshot(sB, &badSnap) < 0, "Gate E6: NaN snapshot should return error < 0");
+
+    const std::vector<dsplab_scheduled_event_t> seq = {
+        {0, DSPLAB_EVT_NOTE_ON_CH, 2, 57, 0.85f, 0.0f, 0.0f},
+        {0, DSPLAB_EVT_CH_EXPR, 2, 0, 0.5f, 0.25f, 0.4f},
+        {120, DSPLAB_EVT_NOTE_ON_CH, 3, 64, 0.80f, 0.0f, 0.0f},
+        {1400, DSPLAB_EVT_NOTE_OFF_CH, 2, 57, 0.0f, 0.0f, 0.0f},
+        {1600, DSPLAB_EVT_NOTE_OFF_CH, 3, 64, 0.0f, 0.0f, 0.0f},
+    };
+    constexpr size_t kSnapFrames = 2400;
+    std::vector<float> aL(kSnapFrames), aR(kSnapFrames), bL(kSnapFrames), bR(kSnapFrames);
+    check(dsplab_synth_render_events(sA, seq.data(), seq.size(), aL.data(), aR.data(), kSnapFrames) == 0,
+          "Gate E6: sA render failed");
+    check(dsplab_synth_render_events(sB, seq.data(), seq.size(), bL.data(), bR.data(), kSnapFrames) == 0,
+          "Gate E6: sB render failed");
+
+    float snapDiff = 0.0f;
+    float snapEnergy = 0.0f;
+    for (size_t i = 0; i < kSnapFrames; ++i) {
+      snapDiff = std::max({snapDiff, std::fabs(aL[i] - bL[i]), std::fabs(aR[i] - bR[i])});
+      snapEnergy += aL[i] * aL[i];
+    }
+    check(snapEnergy > 1.0f, "Gate E6: snapshot render produced unexpected silence");
+    check(snapDiff == 0.0f, "Gate E6: imported snapshot did not render bit-identically: diff=" + std::to_string(snapDiff));
+
+    dsplab_synth_destroy(sA);
+    dsplab_synth_destroy(sB);
+  }
+
+  // ---- Gate E7: Dynamic FX bypass topology, PDC latency 72 -> 0, & FDN tail bounds ----
+  {
+    dsplab_fx_t* fx = dsplab_fx_create(kSr, 256);
+    check(fx != nullptr, "Gate E7: dsplab_fx_create failed");
+    check(dsplab_fx_get_bypass_mask(fx) == 0u, "Gate E7: initial bypass mask must be 0");
+    check(dsplab_fx_latency_samples(fx) == 72u,
+          "Gate E7: expected 72-sample limiter PDC latency @ 48 kHz, got " +
+              std::to_string(dsplab_fx_latency_samples(fx)));
+    const size_t fullTail = dsplab_fx_tail_samples(fx);
+
+    // Bypass chorus (bit 0), phaser (bit 1), and reverb (bit 3); keep lookahead limiter (bit 2) active
+    const uint32_t limOnlyMask = DSPLAB_FX_BYPASS_CHORUS | DSPLAB_FX_BYPASS_PHASER | DSPLAB_FX_BYPASS_FDN_REVERB;
+    dsplab_fx_set_bypass_mask(fx, limOnlyMask);
+    check(dsplab_fx_get_bypass_mask(fx) == limOnlyMask, "Gate E7: bypass mask readback mismatch");
+    check(dsplab_fx_latency_samples(fx) == 72u, "Gate E7: limiter active latency must remain 72");
+    check(dsplab_fx_tail_samples(fx) < fullTail,
+          "Gate E7: bypassing FDN reverb (bit 3) must exclude reverb tail from tailSamples()");
+
+    std::vector<float> impIn(256, 0.0f), impOutL(256, 0.0f), impOutR(256, 0.0f);
+    impIn[0] = 0.5f;
+    dsplab_fx_reset(fx);
+    dsplab_fx_process(fx, impIn.data(), impIn.data(), impOutL.data(), impOutR.data(), impIn.size());
+    size_t peakIdxActive = 0;
+    float peakValActive = 0.0f;
+    for (size_t i = 0; i < impOutL.size(); ++i) {
+      if (std::fabs(impOutL[i]) > peakValActive) {
+        peakValActive = std::fabs(impOutL[i]);
+        peakIdxActive = i;
+      }
+    }
+    check(peakIdxActive == 72u && peakValActive > 0.45f,
+          "Gate E7: limiter-active impulse peak expected at frame 72, got frame " + std::to_string(peakIdxActive));
+
+    // Now bypass bit 2 (comp/limiter) as well -> latency switches 72 -> 0 and impulse lands at frame 0!
+    const uint32_t allBypassMask = limOnlyMask | DSPLAB_FX_BYPASS_COMP_LIMITER;
+    dsplab_fx_set_bypass_mask(fx, allBypassMask);
+    check(dsplab_fx_latency_samples(fx) == 0u,
+          "Gate E7: bypassing bit 2 (limiter) must switch latencySamples() to 0");
+    check(dsplab_fx_tail_samples(fx) == 0u,
+          "Gate E7: bypassing both limiter & reverb must report 0 tailSamples()");
+
+    std::fill(impOutL.begin(), impOutL.end(), 0.0f);
+    std::fill(impOutR.begin(), impOutR.end(), 0.0f);
+    dsplab_fx_reset(fx);
+    dsplab_fx_process(fx, impIn.data(), impIn.data(), impOutL.data(), impOutR.data(), impIn.size());
+    check(std::fabs(impOutL[0] - 0.5f) < 1.0e-6f && std::fabs(impOutL[72]) == 0.0f,
+          "Gate E7: limiter-bypassed impulse must land at exact frame 0");
+
+    dsplab_fx_destroy(fx);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1445,6 +1758,7 @@ int main() {
   testKaiserSincResampler();
   testTransientPhaseVocoder();
   testAuralMeasureAndStemEq();
+  testWave6GlassBoxGatesE3ToE7();
 
   if (gFailures == 0) {
     std::cout << "[PASS] All dsp_core verification tests passed.\n";
